@@ -1,0 +1,156 @@
+// nitgb_core.npk — `nitgb-core` Standalone LLVM 20.1.8 -> Sharp SM83 Compiler CLI Binary (Track E/F, WP-34)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:nitgb_core;
+
+use "./core/manifest.npk".*;
+use "./core/span_fmt.npk".*;
+use "./compile_api.npk".*;
+
+func:arg_str = string(cstring:cs) never fails {
+    pass string_concat(string_from_bytes(cs.ptr, cs.len), "");
+};
+
+func:try_write_text = bool(string:path_str, string:content) never fails {
+    Result<cstring>:cp = to_cstring(path_str);
+    if (cp.is_error) { pass false; }
+    Result<NIL>:wr = write_file(cp.value, content);
+    pass (!wr.is_error);
+};
+
+func:try_read_text = string(string:path_str, bool->:ok_out) never fails {
+    Result<cstring>:cp = to_cstring(path_str);
+    if (cp.is_error) { <-ok_out = false; pass ""; }
+    Result<string>:rd = read_file(cp.value);
+    if (rd.is_error) { <-ok_out = false; pass ""; }
+    <-ok_out = true;
+    pass string_concat(rd.value, "");
+};
+
+async func:emit_stderr_line = NIL(string:msg) {
+    TextWriter<ByteWriter>:ew = relay std_err();
+    Duration:dl = raw duration_ms(2000i64);
+    relay await text_write_line(@ew, msg, dl);
+    pass NIL;
+};
+
+async func:write_checked = bool(string:path_str, string:content) {
+    if (!(raw try_write_text(path_str, content))) {
+        discard((await emit_stderr_line(string_concat("error: cannot write output file: ", path_str))) ?| NIL);
+        pass false;
+    }
+    pass true;
+};
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) {
+        discard((await emit_stderr_line("usage: nitgb-core <input.opt.ll> <nitgb.toml> <out.asm> --raw-ll <raw.ll> [--report-dir <dir>] [--origin <file.npk>]")) ?| NIL);
+        exit 2i32;
+    }
+
+    string:ll_path   = raw arg_str(argv[1i64]);
+    string:toml_path = raw arg_str(argv[2i64]);
+    string:asm_path  = raw arg_str(argv[3i64]);
+    string:raw_ll_p  = "";
+    string:rep_dir   = "";
+    string:origin    = "";
+
+    int64:ai = 4i64;
+    while (ai < argv.len) decreases (argv.len - ai) {
+        string:fl = raw arg_str(argv[ai]);
+        if (string_equals(fl, "--raw-ll") && ((ai + 1i64) < argv.len)) {
+            raw_ll_p = raw arg_str(argv[ai + 1i64]);
+            ai = ai + 2i64;
+            continue;
+        }
+        if (string_equals(fl, "--report-dir") && ((ai + 1i64) < argv.len)) {
+            rep_dir = raw arg_str(argv[ai + 1i64]);
+            ai = ai + 2i64;
+            continue;
+        }
+        if (string_equals(fl, "--origin") && ((ai + 1i64) < argv.len)) {
+            origin = raw arg_str(argv[ai + 1i64]);
+            ai = ai + 2i64;
+            continue;
+        }
+        discard((await emit_stderr_line(string_concat("error: unknown nitgb-core flag: ", fl))) ?| NIL);
+        exit 2i32;
+    }
+
+    bool:ok_ll = false;
+    string:ll_txt = raw try_read_text(ll_path, @ok_ll);
+    if (!ok_ll) {
+        discard((await emit_stderr_line(string_concat("error: cannot read LLVM IR input: ", ll_path))) ?| NIL);
+        exit 1i32;
+    }
+
+    string:raw_ll_txt = "";
+    if (raw_ll_p.len > 0i64) {
+        bool:ok_rll = false;
+        raw_ll_txt = raw try_read_text(raw_ll_p, @ok_rll);
+        if (!ok_rll) {
+            discard((await emit_stderr_line(string_concat("error: cannot read raw LLVM IR input: ", raw_ll_p))) ?| NIL);
+            exit 1i32;
+        }
+    } else {
+        discard((await emit_stderr_line("warning: nitgb-core invoked without --raw-ll <raw.ll>; escaping GameState pointers without an inline struct definition will fail with NITGB-LOWER-002")) ?| NIL);
+    }
+
+    bool:ok_tm = false;
+    string:tm_txt = raw try_read_text(toml_path, @ok_tm);
+    if (!ok_tm) {
+        discard((await emit_stderr_line(string_concat("error: cannot read manifest: ", toml_path))) ?| NIL);
+        exit 1i32;
+    }
+
+    if (origin.len == 0i64) {
+        CartManifest:cm_tmp = raw parse_cart_manifest(tm_txt);
+        origin = string_concat(cm_tmp.entry_npk, "");
+    }
+
+    CoreCompileOutput:res = raw compile_ll_with_raw_to_sm83(ll_txt, raw_ll_txt, tm_txt, origin, asm_path);
+
+    if (rep_dir.len > 0i64) {
+        if (!((await write_checked(string_concat(rep_dir, "/wcet_report.json"), res.report.wcet_json)) ?| false)) { exit 3i32; }
+        if (!((await write_checked(string_concat(rep_dir, "/isr_audit.json"), res.report.isr_json)) ?| false)) { exit 3i32; }
+        if (!((await write_checked(string_concat(rep_dir, "/frame_map.json"), res.report.frame_json)) ?| false)) { exit 3i32; }
+        if (!((await write_checked(string_concat(rep_dir, "/source_map.json"), res.report.smap_json)) ?| false)) { exit 3i32; }
+        if (!((await write_checked(string_concat(rep_dir, "/diagnostics.json"), res.report.diag_json)) ?| false)) { exit 3i32; }
+    }
+
+    if (!res.ok) {
+        int64:di = 0i64;
+        while (di < res.report.diags.count) decreases (res.report.diags.count - di) {
+            discard((await emit_stderr_line(raw format_gcc_diag(@(res.report.diags[di])))) ?| NIL);
+            di = di + 1i64;
+        }
+        exit 1i32;
+    }
+
+    if (!((await write_checked(asm_path, res.asm_text)) ?| false)) { exit 3i32; }
+    if (!((await write_checked(string_concat(asm_path, ".sourcemap.json"), res.report.smap_json)) ?| false)) { exit 3i32; }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (DeadlineExceeded)  { exit 88i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

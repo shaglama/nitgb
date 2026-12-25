@@ -1,0 +1,651 @@
+// isel_intrinsic_rt.npk — SM83 Shifts, Bounded Mul, Unsigned/Signed Div & Rem, LLVM Min/Max & `nitgb_hw_*` Intrinsics (Track E, WP-28)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:isel_intrinsic_rt;
+
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../core/manifest.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../contracts/abi_nitgb.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "../abi/abi_lower.npk".*;
+use "../abi/bank_plan.npk".*;
+use "./sm83_mir.npk".*;
+use "./isel_cmp_branch.npk".*;
+
+// 16-bit unsigned (`UDiv`/`URem`) and two's-complement signed (`SDiv`/`SRem`, truncating toward zero) division:
+//   - Quotient sign (for `SDiv`): negative iff `(dividend < 0) ^ (divisor < 0)` (`(B ^ D) & $80`).
+//   - Remainder sign (for `SRem`): negative iff `(dividend < 0)` (`B & $80`).
+//   - Division by zero returns `0` cleanly with balanced hardware stack (`push af`/`pop af`).
+pub func:isel_div16_clean = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+    int32:uidd = <-uid_counter;
+    <-uid_counter = uidd + 1i32;
+    string:ids   = int_to_string(uidd => int64);
+    string:l_dl  = string_concat(".l_d16l_", ids);
+    string:l_ds  = string_concat(".l_d16s_", ids);
+    string:l_dz  = string_concat(".l_d16z_", ids);
+    string:l_pbc = string_concat(".l_d16pbc_", ids);
+    string:l_pde = string_concat(".l_d16pde_", ids);
+    string:l_pos = string_concat(".l_d16pos_", ids);
+
+    bool:is_signed = (ins.op == LlOp.SDiv) || (ins.op == LlOp.SRem);
+
+    drop mir_load_u16_to_de(out, ff, globals, ins.b, ln, cl);
+    drop mir_load_u16_to_bc(out, ff, globals, ins.a, ln, cl);
+    drop mir_emit_insn(out, "ld hl, $0000", 3i32, 12i32, PAIR_HL, ln, cl);
+    drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "or e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_jr(out, Sm83Cond.Z, l_dz, ln, cl);
+
+    if (is_signed) {
+        // Record desired output sign in `A.7` and save on stack across the 16-bit unsigned loop
+        if (ins.op == LlOp.SDiv) {
+            drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "xor d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        } else {
+            drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+        }
+        drop mir_emit_push(out, "af", PAIR_AF, ln, cl);
+
+        // `BC = |BC|` (`0 - BC` when `B.7 == 1`)
+        drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.NC, l_pbc, ln, cl);
+        drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub c", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+        drop mir_emit_insn(out, "sbc a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+        drop mir_emit_label(out, l_pbc, false, ln, cl);
+
+        // `DE = |DE|` (`0 - DE` when `D.7 == 1`)
+        drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.NC, l_pde, ln, cl);
+        drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld e, a", 1i32, 4i32, CLOB_E, ln, cl);
+        drop mir_emit_insn(out, "sbc a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+        drop mir_emit_label(out, l_pde, false, ln, cl);
+    }
+
+    drop mir_emit_insn(out, "ld a, $10", 2i32, 8i32, CLOB_A, ln, cl);
+    drop mir_emit_label(out, l_dl, false, ln, cl);
+    drop mir_emit_push(out, "af", PAIR_AF, ln, cl);
+    drop mir_emit_insn(out, "sla c", 2i32, 8i32, CLOB_C | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "rl b", 2i32, 8i32, CLOB_B | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "rl l", 2i32, 8i32, CLOB_L | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "rl h", 2i32, 8i32, CLOB_H | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_jr(out, Sm83Cond.C, l_ds, ln, cl);
+    drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+    drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+    drop mir_emit_insn(out, "inc c", 1i32, 4i32, CLOB_C | CLOB_F, ln, cl);
+    drop mir_emit_label(out, l_ds, false, ln, cl);
+    drop mir_emit_pop(out, "af", PAIR_AF, ln, cl);
+    drop mir_emit_insn(out, "dec a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_jr(out, Sm83Cond.NZ, l_dl, ln, cl);
+
+    if ((ins.op == LlOp.UDiv) || (ins.op == LlOp.SDiv)) {
+        drop mir_emit_insn(out, "ld h, b", 1i32, 4i32, CLOB_H, ln, cl);
+        drop mir_emit_insn(out, "ld l, c", 1i32, 4i32, CLOB_L, ln, cl);
+    }
+
+    if (is_signed) {
+        drop mir_emit_pop(out, "af", PAIR_AF, ln, cl);
+        drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.NC, l_pos, ln, cl);
+        drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub l", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+        drop mir_emit_insn(out, "sbc a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sub h", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        drop mir_emit_label(out, l_pos, false, ln, cl);
+    }
+
+    drop mir_emit_label(out, l_dz, false, ln, cl);
+    drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+    pass NIL;
+};
+
+pub func:isel_shift_mul_div = bool(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+
+    if ((ins.op == LlOp.Shl) || (ins.op == LlOp.LShr) || (ins.op == LlOp.AShr)) {
+        if (ins.dst_bits <= 8i32) {
+            if (ins.b.kind == OpKind.Imm) {
+                int32:cnt = ins.b.imm & 7i32;
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                int32:k = 0i32;
+                while (k < cnt) decreases (cnt - k) {
+                    if (ins.op == LlOp.Shl)  { drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                    if (ins.op == LlOp.LShr) { drop mir_emit_insn(out, "srl a", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl); }
+                    if (ins.op == LlOp.AShr) { drop mir_emit_insn(out, "sra a", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl); }
+                    k = k + 1i32;
+                }
+            } else {
+                int32:lbl_seq = <-uid_counter;
+                <-uid_counter = lbl_seq + 1i32;
+                string:l_lp = string_concat(".l_sh8l_", int_to_string(lbl_seq => int64));
+                string:l_dn = string_concat(".l_sh8d_", int_to_string(lbl_seq => int64));
+                drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+                drop mir_emit_insn(out, "and $07", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                drop mir_emit_insn(out, "inc b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.Z, l_dn, ln, cl);
+                drop mir_emit_label(out, l_lp, false, ln, cl);
+                if (ins.op == LlOp.Shl)  { drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.LShr) { drop mir_emit_insn(out, "srl a", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.AShr) { drop mir_emit_insn(out, "sra a", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl); }
+                drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NZ, l_lp, ln, cl);
+                drop mir_emit_label(out, l_dn, false, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+
+        if (ins.b.kind == OpKind.Imm) {
+            int32:cnt16 = ins.b.imm & 15i32;
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            int32:k2 = 0i32;
+            while (k2 < cnt16) decreases (cnt16 - k2) {
+                if (ins.op == LlOp.Shl) {
+                    drop mir_emit_insn(out, "add hl, hl", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+                }
+                if (ins.op == LlOp.LShr) {
+                    drop mir_emit_insn(out, "srl h", 2i32, 8i32, CLOB_H | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "rr l", 2i32, 8i32, CLOB_L | CLOB_F, ln, cl);
+                }
+                if (ins.op == LlOp.AShr) {
+                    drop mir_emit_insn(out, "sra h", 2i32, 8i32, CLOB_H | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "rr l", 2i32, 8i32, CLOB_L | CLOB_F, ln, cl);
+                }
+                k2 = k2 + 1i32;
+            }
+        } else {
+            int32:uid2 = <-uid_counter;
+            <-uid_counter = uid2 + 1i32;
+            string:l_lp2 = string_concat(".l_sh16l_", int_to_string(uid2 => int64));
+            string:l_dn2 = string_concat(".l_sh16d_", int_to_string(uid2 => int64));
+            drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_insn(out, "and $0F", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "inc b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Z, l_dn2, ln, cl);
+            drop mir_emit_label(out, l_lp2, false, ln, cl);
+            if (ins.op == LlOp.Shl) {
+                drop mir_emit_insn(out, "add hl, hl", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+            }
+            if (ins.op == LlOp.LShr) {
+                drop mir_emit_insn(out, "srl h", 2i32, 8i32, CLOB_H | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "rr l", 2i32, 8i32, CLOB_L | CLOB_F, ln, cl);
+            }
+            if (ins.op == LlOp.AShr) {
+                drop mir_emit_insn(out, "sra h", 2i32, 8i32, CLOB_H | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "rr l", 2i32, 8i32, CLOB_L | CLOB_F, ln, cl);
+            }
+            drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NZ, l_lp2, ln, cl);
+            drop mir_emit_label(out, l_dn2, false, ln, cl);
+        }
+        drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.Mul) {
+        int32:uidm = <-uid_counter;
+        <-uid_counter = uidm + 1i32;
+        if (ins.dst_bits <= 8i32) {
+            string:l_ml = string_concat(".l_mull_", int_to_string(uidm => int64));
+            string:l_ms = string_concat(".l_muls_", int_to_string(uidm => int64));
+            drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+            drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld b, $08", 2i32, 8i32, CLOB_B, ln, cl);
+            drop mir_emit_label(out, l_ml, false, ln, cl);
+            drop mir_emit_insn(out, "srl c", 2i32, 8i32, CLOB_C | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NC, l_ms, ln, cl);
+            drop mir_emit_insn(out, "add a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_label(out, l_ms, false, ln, cl);
+            drop mir_emit_insn(out, "sla d", 2i32, 8i32, CLOB_D | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NZ, l_ml, ln, cl);
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            // Distinct `.l_m16l_` label so `wcet_cfg.npk` charges all 16 loop trips (B2)!
+            string:l_ml16 = string_concat(".l_m16l_", int_to_string(uidm => int64));
+            string:l_ms16 = string_concat(".l_m16s_", int_to_string(uidm => int64));
+            drop mir_load_u16_to_bc(out, ff, globals, ins.b, ln, cl);
+            drop mir_load_u16_to_de(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "ld hl, $0000", 3i32, 12i32, PAIR_HL, ln, cl);
+            drop mir_emit_insn(out, "ld a, $10", 2i32, 8i32, CLOB_A, ln, cl);
+            drop mir_emit_label(out, l_ml16, false, ln, cl);
+            drop mir_emit_insn(out, "srl b", 2i32, 8i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "rr c", 2i32, 8i32, CLOB_C | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NC, l_ms16, ln, cl);
+            drop mir_emit_insn(out, "add hl, de", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+            drop mir_emit_label(out, l_ms16, false, ln, cl);
+            drop mir_emit_insn(out, "sla e", 2i32, 8i32, CLOB_E | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "rl d", 2i32, 8i32, CLOB_D | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "dec a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NZ, l_ml16, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if ((ins.op == LlOp.UDiv) || (ins.op == LlOp.URem) || (ins.op == LlOp.SDiv) || (ins.op == LlOp.SRem)) {
+        if (ins.dst_bits <= 8i32) {
+            int32:uidd = <-uid_counter;
+            <-uid_counter = uidd + 1i32;
+            string:ids   = int_to_string(uidd => int64);
+            string:l_dl  = string_concat(".l_divl_", ids);
+            string:l_ds  = string_concat(".l_divs_", ids);
+            string:l_dz  = string_concat(".l_divz_", ids);
+            string:l_pc  = string_concat(".l_divpc_", ids);
+            string:l_pd  = string_concat(".l_divpd_", ids);
+            string:l_pos = string_concat(".l_divpos_", ids);
+            bool:is_sgn8 = (ins.op == LlOp.SDiv) || (ins.op == LlOp.SRem);
+
+            drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+            drop mir_emit_insn(out, "ld e, $00", 2i32, 8i32, CLOB_E, ln, cl);
+            drop mir_emit_insn(out, "ld h, $00", 2i32, 8i32, CLOB_H, ln, cl);
+            drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "inc d", 1i32, 4i32, CLOB_D | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "dec d", 1i32, 4i32, CLOB_D | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Z, l_dz, ln, cl);
+
+            if (is_sgn8) {
+                if (ins.op == LlOp.SDiv) {
+                    drop mir_emit_insn(out, "ld a, c", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "xor d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                } else {
+                    drop mir_emit_insn(out, "ld h, c", 1i32, 4i32, CLOB_H, ln, cl);
+                }
+                drop mir_emit_insn(out, "ld a, c", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NC, l_pc, ln, cl);
+                drop mir_emit_insn(out, "ld a, c", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "cpl", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "inc a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                drop mir_emit_label(out, l_pc, false, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NC, l_pd, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "cpl", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "inc a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+                drop mir_emit_label(out, l_pd, false, ln, cl);
+                drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            }
+
+            drop mir_emit_insn(out, "ld b, $08", 2i32, 8i32, CLOB_B, ln, cl);
+            drop mir_emit_label(out, l_dl, false, ln, cl);
+            drop mir_emit_insn(out, "sla c", 2i32, 8i32, CLOB_C | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "rla", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "sla e", 2i32, 8i32, CLOB_E | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "cp d", 1i32, 4i32, CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.C, l_ds, ln, cl);
+            drop mir_emit_insn(out, "sub d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "inc e", 1i32, 4i32, CLOB_E | CLOB_F, ln, cl);
+            drop mir_emit_label(out, l_ds, false, ln, cl);
+            drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.NZ, l_dl, ln, cl);
+
+            if ((ins.op == LlOp.UDiv) || (ins.op == LlOp.SDiv)) {
+                drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+            }
+            if (is_sgn8) {
+                drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NC, l_pos, ln, cl);
+                drop mir_emit_insn(out, "cpl", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "inc a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_label(out, l_pos, false, ln, cl);
+            }
+
+            drop mir_emit_label(out, l_dz, false, ln, cl);
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop isel_div16_clean(out, ff, globals, ins, uid_counter);
+        }
+        pass true;
+    }
+
+    pass false;
+};
+
+func:store_arg_to_callee_slot = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    string:psym,
+    int32:byte_sz,
+    LlOperand:arg_op,
+    int32:ln,
+    int32:cl
+) never fails {
+    bool:is_hram = raw str_starts(psym, "h_");
+    if (byte_sz == 1i32) {
+        drop mir_load_u8_to_a(out, ff, globals, arg_op, ln, cl);
+        if (is_hram) {
+            drop mir_emit_insn(out, string_concat("ldh [", string_concat(psym, "], a")), 2i32, 12i32, 0u8, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld [", string_concat(psym, "], a")), 3i32, 16i32, 0u8, ln, cl);
+        }
+    } else {
+        drop mir_load_u16_to_hl(out, ff, globals, arg_op, ln, cl);
+        if (is_hram) {
+            drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh [", string_concat(psym, "], a")), 2i32, 12i32, 0u8, ln, cl);
+            drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh [", string_concat(psym, " + 1], a")), 2i32, 12i32, 0u8, ln, cl);
+        } else {
+            drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld [", string_concat(psym, "], a")), 3i32, 16i32, 0u8, ln, cl);
+            drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld [", string_concat(psym, " + 1], a")), 3i32, 16i32, 0u8, ln, cl);
+        }
+    }
+    pass NIL;
+};
+
+pub func:isel_call_or_intrinsic = bool(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    int32:caller_bank,
+    CartManifest:cm,
+    List<LlGlobal>:globals,
+    List<FnAbiSig>:abi_sigs,
+    BankPlan:bp,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    if (ins.op != LlOp.Call) { pass false; }
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+    string:cal = string_concat(ins.callee, "");
+
+    if (string_equals(cal, "@npk_chain_reset") || string_equals(cal, "@npk_trap") ||
+        raw str_starts(cal, "@llvm.assume") || raw str_starts(cal, "@llvm.lifetime.")) {
+        pass true;
+    }
+
+    // LLVM min/max intrinsics
+    if (raw str_starts(cal, "@llvm.umin.") || raw str_starts(cal, "@llvm.umax.") || raw str_starts(cal, "@llvm.smin.") || raw str_starts(cal, "@llvm.smax.")) {
+        if (ins.call_args.count >= 2i64) {
+            CmpPred:pr = CmpPred.Ult;
+            if (raw str_starts(cal, "@llvm.umax.")) { pr = CmpPred.Ugt; }
+            if (raw str_starts(cal, "@llvm.smin.")) { pr = CmpPred.Slt; }
+            if (raw str_starts(cal, "@llvm.smax.")) { pr = CmpPred.Sgt; }
+            int32:lbl_seq = <-uid_counter;
+            <-uid_counter = lbl_seq + 1i32;
+            string:l_pick_b = string_concat(".l_mmb_", int_to_string(lbl_seq => int64));
+            string:l_mm_dn  = string_concat(".l_mmd_", int_to_string(lbl_seq => int64));
+            LlInstr:cmp_ins = LlInstr{
+                op: LlOp.ICmp,
+                dst: "",
+                dst_bits: 1i32,
+                pred: pr,
+                a: raw copy_operand(ins.call_args[0i64]),
+                b: raw copy_operand(ins.call_args[1i64]),
+                c: raw op_none(),
+                gep_const_off: 0i32,
+                gep_idx_scale: 1i32,
+                alloca_bytes: 0i32,
+                callee: "",
+                false_bb: "",
+                call_args: raw list_init::<LlOperand>(1i64),
+                phi_in: raw list_init::<PhiIncoming>(1i64),
+                sw_arms: raw list_init::<SwitchArm>(1i64),
+                raw_line: "",
+                dbg_line: ln,
+                dbg_col: cl
+            };
+            discard(raw isel_icmp_or_select(out, ff, globals, cmp_ins, uid_counter));
+            drop mir_emit_insn(out, "or a", 1i32, 4i32, CLOB_F, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Z, l_pick_b, ln, cl);
+            if (ins.dst_bits <= 8i32) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.call_args[0i64], ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.Always, l_mm_dn, ln, cl);
+                drop mir_emit_label(out, l_pick_b, false, ln, cl);
+                drop mir_load_u8_to_a(out, ff, globals, ins.call_args[1i64], ln, cl);
+                drop mir_emit_label(out, l_mm_dn, false, ln, cl);
+                drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            } else {
+                drop mir_load_u16_to_hl(out, ff, globals, ins.call_args[0i64], ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.Always, l_mm_dn, ln, cl);
+                drop mir_emit_label(out, l_pick_b, false, ln, cl);
+                drop mir_load_u16_to_hl(out, ff, globals, ins.call_args[1i64], ln, cl);
+                drop mir_emit_label(out, l_mm_dn, false, ln, cl);
+                drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            }
+        }
+        pass true;
+    }
+
+    // `libnitgb` Inline Hardware Intrinsics (`@npk.hw.nitgb_hw_*`)
+    if ((raw find_sub_from(cal, "nitgb_hw_mmio_write", 0i64)) >= 0i64) {
+        if (ins.call_args.count >= 2i64) {
+            LlOperand:reg = raw copy_operand(ins.call_args[0i64]);
+            LlOperand:val = raw copy_operand(ins.call_args[1i64]);
+            if ((reg.kind == OpKind.Imm) && ((reg.imm & 65280i32) == 65280i32)) {
+                drop mir_load_u8_to_a(out, ff, globals, val, ln, cl);
+                drop mir_emit_insn(out, string_concat("ldh [", string_concat(raw hex_u16(reg.imm), "], a")), 2i32, 12i32, 0u8, ln, cl);
+            } else {
+                drop mir_load_u16_to_hl(out, ff, globals, reg, ln, cl);
+                drop mir_load_u8_to_a(out, ff, globals, val, ln, cl);
+                drop mir_emit_insn(out, "ld [hl], a", 1i32, 8i32, 0u8, ln, cl);
+            }
+        }
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_mmio_read", 0i64)) >= 0i64) {
+        if (ins.call_args.count >= 1i64) {
+            LlOperand:reg2 = raw copy_operand(ins.call_args[0i64]);
+            if ((reg2.kind == OpKind.Imm) && ((reg2.imm & 65280i32) == 65280i32)) {
+                drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(raw hex_u16(reg2.imm), "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            } else {
+                drop mir_load_u16_to_hl(out, ff, globals, reg2, ln, cl);
+                drop mir_emit_insn(out, "ld a, [hl]", 1i32, 8i32, CLOB_A, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_vram_write", 0i64)) >= 0i64) {
+        if (ins.call_args.count >= 2i64) {
+            LlOperand:vaddr = raw copy_operand(ins.call_args[0i64]);
+            LlOperand:vval  = raw copy_operand(ins.call_args[1i64]);
+            if (vaddr.kind == OpKind.Imm) {
+                drop mir_load_u8_to_a(out, ff, globals, vval, ln, cl);
+                drop mir_emit_insn(out, string_concat("ld [", string_concat(raw hex_u16(vaddr.imm), "], a")), 3i32, 16i32, 0u8, ln, cl);
+            } else {
+                drop mir_load_u16_to_hl(out, ff, globals, vaddr, ln, cl);
+                drop mir_load_u8_to_a(out, ff, globals, vval, ln, cl);
+                drop mir_emit_insn(out, "ld [hl], a", 1i32, 8i32, 0u8, ln, cl);
+            }
+        }
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_vram_read", 0i64)) >= 0i64) {
+        if (ins.call_args.count >= 1i64) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.call_args[0i64], ln, cl);
+            drop mir_emit_insn(out, "ld a, [hl]", 1i32, 8i32, CLOB_A, ln, cl);
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_oam_set", 0i64)) >= 0i64) {
+        if (ins.call_args.count >= 5i64) {
+            drop mir_load_u8_to_a(out, ff, globals, ins.call_args[0i64], ln, cl);
+            drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "add a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, "ld h, HIGH(v_shadow_oam)", 2i32, 8i32, CLOB_H, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.call_args[1i64], ln, cl);
+            drop mir_emit_insn(out, "ld [hl+], a", 1i32, 8i32, PAIR_HL, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.call_args[2i64], ln, cl);
+            drop mir_emit_insn(out, "ld [hl+], a", 1i32, 8i32, PAIR_HL, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.call_args[3i64], ln, cl);
+            drop mir_emit_insn(out, "ld [hl+], a", 1i32, 8i32, PAIR_HL, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.call_args[4i64], ln, cl);
+            drop mir_emit_insn(out, "ld [hl], a", 1i32, 8i32, 0u8, ln, cl);
+        }
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_oam_dma", 0i64)) >= 0i64) {
+        drop mir_emit_call(out, "h_oam_dma", CLOB_A | CLOB_F, true, ln, cl);
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_wait_hblank", 0i64)) >= 0i64) {
+        int32:uidw = <-uid_counter;
+        <-uid_counter = uidw + 1i32;
+        string:l_whb = string_concat(".l_whb_", int_to_string(uidw => int64));
+        drop mir_emit_label(out, l_whb, false, ln, cl);
+        drop mir_emit_insn(out, "ldh a, [$FF41]", 2i32, 12i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, "and $03", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.NZ, l_whb, ln, cl);
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_halt", 0i64)) >= 0i64) {
+        drop mir_emit_insn(out, "halt", 1i32, 4i32, 0u8, ln, cl);
+        drop mir_emit_insn(out, "nop", 1i32, 4i32, 0u8, ln, cl);
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_ei", 0i64)) >= 0i64) {
+        drop mir_emit_insn(out, "ei", 1i32, 4i32, 0u8, ln, cl);
+        pass true;
+    }
+
+    if ((raw find_sub_from(cal, "nitgb_hw_di", 0i64)) >= 0i64) {
+        drop mir_emit_insn(out, "di", 1i32, 4i32, 0u8, ln, cl);
+        pass true;
+    }
+
+    // Normal User / SDK Function Call via `NitGbABI v1`: NEVER silently drop an unknown external call!
+    int32:sidx = raw lookup_fn_abi(abi_sigs, cal);
+    if (sidx < 0i32) {
+        pass false;
+    }
+    int32:callee_bank = raw lookup_fn_bank(bp, cal);
+    bool:cross_bank = raw needs_bank_trampoline(cm.tiny_32k, caller_bank, callee_bank);
+
+    if (cross_bank) {
+        int64:pi = 0i64;
+        while ((pi < abi_sigs[sidx].params.count) && (pi < ins.call_args.count)) decreases (abi_sigs[sidx].params.count - pi) {
+            if (abi_sigs[sidx].params[pi].loc != AbiLoc.FoldedRootState) {
+                drop store_arg_to_callee_slot(out, ff, globals, abi_sigs[sidx].params[pi].frame_sym, abi_sigs[sidx].params[pi].byte_size, ins.call_args[pi], ln, cl);
+            }
+            pi = pi + 1i64;
+        }
+        string:bentry = string_concat(abi_sigs[sidx].asm_fn_sym, "_bentry");
+        if (cm.mapper == CartMapper.Mbc5) {
+            // MBC5 9-bit bank (`1..511`): `C` = low 8 bits (`$2000`), `B` = bit 8 (`$3000`)!
+            drop mir_emit_insn(out, string_concat("ld bc, ", raw hex_u16(callee_bank)), 3i32, 12i32, PAIR_BC, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld b, ", raw hex_u8(callee_bank)), 2i32, 8i32, CLOB_B, ln, cl);
+        }
+        drop mir_emit_insn(out, string_concat("ld hl, ", bentry), 3i32, 12i32, PAIR_HL, ln, cl);
+        drop mir_emit_call(out, "f_nitgb_bcall", PAIR_AF | PAIR_BC | PAIR_DE | PAIR_HL, false, ln, cl);
+    } else {
+        int64:pi2 = 0i64;
+        while ((pi2 < abi_sigs[sidx].params.count) && (pi2 < ins.call_args.count)) decreases (abi_sigs[sidx].params.count - pi2) {
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.StaticSlot) {
+                drop store_arg_to_callee_slot(out, ff, globals, abi_sigs[sidx].params[pi2].frame_sym, abi_sigs[sidx].params[pi2].byte_size, ins.call_args[pi2], ln, cl);
+            }
+            pi2 = pi2 + 1i64;
+        }
+        pi2 = 0i64;
+        while ((pi2 < abi_sigs[sidx].params.count) && (pi2 < ins.call_args.count)) decreases (abi_sigs[sidx].params.count - pi2) {
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.RegDE) {
+                drop mir_load_u16_to_de(out, ff, globals, ins.call_args[pi2], ln, cl);
+            }
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.RegE) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.call_args[pi2], ln, cl);
+                drop mir_emit_insn(out, "ld e, a", 1i32, 4i32, CLOB_E, ln, cl);
+            }
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.RegD) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.call_args[pi2], ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+            }
+            pi2 = pi2 + 1i64;
+        }
+        pi2 = 0i64;
+        while ((pi2 < abi_sigs[sidx].params.count) && (pi2 < ins.call_args.count)) decreases (abi_sigs[sidx].params.count - pi2) {
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.RegBC) {
+                drop mir_load_u16_to_bc(out, ff, globals, ins.call_args[pi2], ln, cl);
+            }
+            pi2 = pi2 + 1i64;
+        }
+        pi2 = 0i64;
+        while ((pi2 < abi_sigs[sidx].params.count) && (pi2 < ins.call_args.count)) decreases (abi_sigs[sidx].params.count - pi2) {
+            if (abi_sigs[sidx].params[pi2].loc == AbiLoc.RegA) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.call_args[pi2], ln, cl);
+            }
+            pi2 = pi2 + 1i64;
+        }
+        drop mir_emit_call(out, abi_sigs[sidx].asm_fn_sym, 0u8, false, ln, cl);
+    }
+
+    if ((ins.dst.len > 0i64) && (abi_sigs[sidx].ret_bytes > 0i32)) {
+        if (abi_sigs[sidx].ret_bytes == 1i32) {
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+    }
+    pass true;
+};

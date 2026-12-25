@@ -1,0 +1,319 @@
+// ll_narrow.npk — Status-Zero Tuple Stripper, Trap-Guard Elider & `i64->i16` Address Narrower (Track C, WP-15)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:ll_narrow;
+
+use "../core/intern.npk".*;
+use "./ll_lexer.npk".*;
+use "./ll_globals.npk".*;
+use "./ll_reader.npk".*;
+
+pub func:block_is_trap_only = bool(LlBlock:bb) never fails {
+    int64:i = 0i64;
+    while (i < bb.instrs.count) decreases (bb.instrs.count - i) {
+        if (bb.instrs[i].op == LlOp.Call) {
+            if (string_equals(bb.instrs[i].callee, "@npk_trap")) {
+                pass true;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:list_has_str = bool(List<string>:xs, string:target) never fails {
+    int64:i = 0i64;
+    while (i < xs.count) decreases (xs.count - i) {
+        if (string_equals(xs[i], target)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:narrow_bits = int32(int32:b) never fails {
+    if (b > 16i32) { pass 16i32; }
+    pass b;
+};
+
+func:copy_narrow_op = LlOperand(LlOperand:src) never fails {
+    pass LlOperand{
+        kind: src.kind,
+        imm: src.imm,
+        sym: string_concat(src.sym, ""),
+        bit_width: raw narrow_bits(src.bit_width),
+        out_of_i16_range: src.out_of_i16_range
+    };
+};
+
+func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
+    LlOp:op = src.op;
+    LlOperand:na = raw copy_narrow_op(src.a);
+    LlOperand:nb = raw copy_narrow_op(src.b);
+    LlOperand:nc = raw copy_narrow_op(src.c);
+    int32:nbits = raw narrow_bits(src.dst_bits);
+    string:ncal = string_concat(src.callee, "");
+    string:nfbb = string_concat(src.false_bb, "");
+
+    if (op == LlOp.Call) {
+        if (raw str_starts(ncal, "@llvm.sadd.with.overflow.") || raw str_starts(ncal, "@llvm.uadd.with.overflow.")) {
+            op = LlOp.Add;
+            na = raw copy_narrow_op(src.call_args[0i64]);
+            nb = raw copy_narrow_op(src.call_args[1i64]);
+            nbits = na.bit_width;
+        } else {
+            if (raw str_starts(ncal, "@llvm.ssub.with.overflow.") || raw str_starts(ncal, "@llvm.usub.with.overflow.")) {
+                op = LlOp.Sub;
+                na = raw copy_narrow_op(src.call_args[0i64]);
+                nb = raw copy_narrow_op(src.call_args[1i64]);
+                nbits = na.bit_width;
+            } else {
+                if (raw str_starts(ncal, "@llvm.smul.with.overflow.") || raw str_starts(ncal, "@llvm.umul.with.overflow.")) {
+                    op = LlOp.Mul;
+                    na = raw copy_narrow_op(src.call_args[0i64]);
+                    nb = raw copy_narrow_op(src.call_args[1i64]);
+                    nbits = na.bit_width;
+                }
+            }
+        }
+    } else {
+        if (op == LlOp.InsertValue) {
+            op = LlOp.Move;
+            if (src.dst_bits == 0i32) {
+                na = raw op_imm(0i32, 0i32);
+                nbits = 0i32;
+            } else {
+                if (src.gep_const_off == 0i32) {
+                    na = raw copy_narrow_op(src.b);
+                }
+                nbits = na.bit_width;
+            }
+        } else {
+            if (op == LlOp.ExtractValue) {
+                op = LlOp.Move;
+                if (src.gep_const_off == 0i32) {
+                    if (nbits > 0i32) {
+                        na.bit_width = nbits;
+                    } else {
+                        nbits = na.bit_width;
+                    }
+                } else {
+                    int32:ew = nbits;
+                    if (ew <= 0i32) { ew = 1i32; }
+                    na = raw op_imm(0i32, ew);
+                    nbits = ew;
+                }
+            } else {
+                if ((op == LlOp.Ret) && (src.dst_bits == 0i32)) {
+                    // `ll_validate.npk` has already proven `{ i32 }` return status is `0`; lower as `RetVoid`.
+                    op = LlOp.RetVoid;
+                    na = raw op_none();
+                    nbits = 0i32;
+                } else {
+                    if (op == LlOp.CondBr) {
+                        bool:t_trap = raw list_has_str(trap_bbs, ncal);
+                        bool:f_trap = raw list_has_str(trap_bbs, nfbb);
+                        if (t_trap && (!f_trap)) {
+                            op = LlOp.Br;
+                            ncal = string_concat(nfbb, "");
+                            nfbb = "";
+                        } else {
+                            if (f_trap && (!t_trap)) {
+                                op = LlOp.Br;
+                                nfbb = "";
+                            }
+                        }
+                    } else {
+                        if (op == LlOp.Switch) {
+                            if ((raw list_has_str(trap_bbs, nfbb)) && (src.sw_arms.count > 0i64)) {
+                                nfbb = string_concat(src.sw_arms[0i64].target_bb, "");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // When `zext i16 -> i64`, `sext i16 -> i64`, or `trunc i64 -> i16` narrows to equal 16-bit widths,
+    // convert to a width-preserving `Move` so `isel_alu_mem` never treats `i16 -> i16` as an `i8 -> i16` extension!
+    if (((op == LlOp.Trunc) || (op == LlOp.ZExt) || (op == LlOp.SExt)) && (nbits == na.bit_width)) {
+        op = LlOp.Move;
+    }
+
+    List<LlOperand>:nargs = raw list_init::<LlOperand>(src.call_args.count + 1i64);
+    int64:ai = 0i64;
+    while (ai < src.call_args.count) decreases (src.call_args.count - ai) {
+        drop list_push(@nargs, raw copy_narrow_op(src.call_args[ai]));
+        ai = ai + 1i64;
+    }
+
+    List<PhiIncoming>:nphi = raw list_init::<PhiIncoming>(src.phi_in.count + 1i64);
+    int64:pi = 0i64;
+    while (pi < src.phi_in.count) decreases (src.phi_in.count - pi) {
+        if (!(raw list_has_str(trap_bbs, src.phi_in[pi].pred_bb))) {
+            drop list_push(@nphi, PhiIncoming{
+                val: raw copy_narrow_op(src.phi_in[pi].val),
+                pred_bb: string_concat(src.phi_in[pi].pred_bb, "")
+            });
+        }
+        pi = pi + 1i64;
+    }
+
+    List<SwitchArm>:nsw = raw list_init::<SwitchArm>(src.sw_arms.count + 1i64);
+    int64:si = 0i64;
+    while (si < src.sw_arms.count) decreases (src.sw_arms.count - si) {
+        drop list_push(@nsw, SwitchArm{
+            case_val: src.sw_arms[si].case_val,
+            out_of_range: src.sw_arms[si].out_of_range,
+            target_bb: string_concat(src.sw_arms[si].target_bb, "")
+        });
+        si = si + 1i64;
+    }
+
+    pass LlInstr{
+        op: op,
+        dst: string_concat(src.dst, ""),
+        dst_bits: nbits,
+        pred: src.pred,
+        a: move(na),
+        b: move(nb),
+        c: move(nc),
+        gep_const_off: src.gep_const_off,
+        gep_idx_scale: src.gep_idx_scale,
+        alloca_bytes: src.alloca_bytes,
+        callee: move(ncal),
+        false_bb: move(nfbb),
+        call_args: move(nargs),
+        phi_in: move(nphi),
+        sw_arms: move(nsw),
+        raw_line: string_concat(src.raw_line, ""),
+        dbg_line: src.dbg_line,
+        dbg_col: src.dbg_col
+    };
+};
+
+func:narrow_fn = LlFn(LlFn:f) never fails {
+    List<string>:trap_bbs = raw list_init::<string>(8i64);
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        if (raw block_is_trap_only(f.blocks[bi])) {
+            drop list_push(@trap_bbs, string_concat(f.blocks[bi].label, ""));
+        }
+        bi = bi + 1i64;
+    }
+
+    List<LlBlock>:nbbs = raw list_init::<LlBlock>(f.blocks.count + 1i64);
+    bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        if (!(raw list_has_str(trap_bbs, f.blocks[bi].label))) {
+            List<LlInstr>:nins = raw list_init::<LlInstr>(f.blocks[bi].instrs.count + 1i64);
+            int64:ii = 0i64;
+            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+                drop list_push(@nins, raw narrow_instr(f.blocks[bi].instrs[ii], trap_bbs));
+                ii = ii + 1i64;
+            }
+            drop list_push(@nbbs, LlBlock{
+                label: string_concat(f.blocks[bi].label, ""),
+                instrs: move(nins)
+            });
+        }
+        bi = bi + 1i64;
+    }
+
+    List<LlParam>:nps = raw list_init::<LlParam>(f.params.count + 1i64);
+    int64:pm = 0i64;
+    while (pm < f.params.count) decreases (f.params.count - pm) {
+        drop list_push(@nps, LlParam{
+            name: string_concat(f.params[pm].name, ""),
+            ty_str: string_concat(f.params[pm].ty_str, ""),
+            bits: raw narrow_bits(f.params[pm].bits),
+            is_ptr: f.params[pm].is_ptr
+        });
+        pm = pm + 1i64;
+    }
+
+    pass LlFn{
+        llvm_name: string_concat(f.llvm_name, ""),
+        ret_ty: string_concat(f.ret_ty, ""),
+        ret_bits: raw narrow_bits(f.ret_bits),
+        rom_bank: f.rom_bank,
+        params: move(nps),
+        blocks: move(nbbs)
+    };
+};
+
+pub func:ll_narrow_module = LlModule(LlModule:m) never fails {
+    List<NamedStructTy>:nsts = raw list_init::<NamedStructTy>(m.structs.count + 1i64);
+    int64:si = 0i64;
+    while (si < m.structs.count) decreases (m.structs.count - si) {
+        List<int32>:fo = raw list_init::<int32>(m.structs[si].field_offsets.count + 1i64);
+        List<int32>:fs = raw list_init::<int32>(m.structs[si].field_sizes.count + 1i64);
+        List<string>:ft = raw list_init::<string>(m.structs[si].field_types.count + 1i64);
+        int64:fk = 0i64;
+        while (fk < m.structs[si].field_offsets.count) decreases (m.structs[si].field_offsets.count - fk) {
+            drop list_push(@fo, m.structs[si].field_offsets[fk]);
+            drop list_push(@fs, m.structs[si].field_sizes[fk]);
+            fk = fk + 1i64;
+        }
+        int64:ftk = 0i64;
+        while (ftk < m.structs[si].field_types.count) decreases (m.structs[si].field_types.count - ftk) {
+            drop list_push(@ft, string_concat(m.structs[si].field_types[ftk], ""));
+            ftk = ftk + 1i64;
+        }
+        drop list_push(@nsts, NamedStructTy{
+            name: string_concat(m.structs[si].name, ""),
+            byte_size: m.structs[si].byte_size,
+            abi_align: m.structs[si].abi_align,
+            has_ptr_field: m.structs[si].has_ptr_field,
+            has_unknown_field: m.structs[si].has_unknown_field,
+            field_offsets: move(fo),
+            field_sizes: move(fs),
+            field_types: move(ft)
+        });
+        si = si + 1i64;
+    }
+
+    List<LlGlobal>:ngls = raw list_init::<LlGlobal>(m.globals.count + 1i64);
+    int64:gi = 0i64;
+    while (gi < m.globals.count) decreases (m.globals.count - gi) {
+        List<uint8>:ib = raw list_init::<uint8>(m.globals[gi].init_bytes.count + 1i64);
+        int64:bi = 0i64;
+        while (bi < m.globals[gi].init_bytes.count) decreases (m.globals[gi].init_bytes.count - bi) {
+            drop list_push(@ib, m.globals[gi].init_bytes[bi]);
+            bi = bi + 1i64;
+        }
+        drop list_push(@ngls, LlGlobal{
+            valid: m.globals[gi].valid,
+            llvm_name: string_concat(m.globals[gi].llvm_name, ""),
+            is_constant: m.globals[gi].is_constant,
+            has_ptr_or_bad_ty: m.globals[gi].has_ptr_or_bad_ty,
+            has_nonzero_mut_init: m.globals[gi].has_nonzero_mut_init,
+            byte_size: m.globals[gi].byte_size,
+            rom_bank: m.globals[gi].rom_bank,
+            init_bytes: move(ib)
+        });
+        gi = gi + 1i64;
+    }
+
+    List<LlFn>:nfns = raw list_init::<LlFn>(m.fns.count + 1i64);
+    int64:fi = 0i64;
+    while (fi < m.fns.count) decreases (m.fns.count - fi) {
+        drop list_push(@nfns, raw narrow_fn(m.fns[fi]));
+        fi = fi + 1i64;
+    }
+
+    List<string>:nerr = raw list_init::<string>(m.parse_errors.count + 1i64);
+    int64:ei = 0i64;
+    while (ei < m.parse_errors.count) decreases (m.parse_errors.count - ei) {
+        drop list_push(@nerr, string_concat(m.parse_errors[ei], ""));
+        ei = ei + 1i64;
+    }
+
+    pass LlModule{
+        source_file: string_concat(m.source_file, ""),
+        structs: move(nsts),
+        globals: move(ngls),
+        fns: move(nfns),
+        parse_errors: move(nerr)
+    };
+};

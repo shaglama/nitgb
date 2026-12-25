@@ -1,0 +1,285 @@
+// wcet_cfg.npk — `NITGB-VERIFY-002` (`4560` T VBlank) & `NITGB-VERIFY-003` (`80` T HBlank) WCET Analyzer (Track F, WP-36)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:wcet_cfg;
+
+use "../core/intern.npk".*;
+use "../core/span_fmt.npk".*;
+use "../core/json_report.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../codegen/sm83_mir.npk".*;
+
+pub struct:WcetVerifyResult = {
+    bool:all_passed;
+    List<WcetRow>:rows;
+    List<CompilerDiag>:diags;
+};
+
+struct:FnCostMemo = {
+    int32:tcycles;
+    bool:has_dma;
+    bool:has_unbounded_loop;
+};
+
+func:root_budget_tcycles = int32(RootKind:rk) never fails {
+    pick (rk) {
+        (RootKind.VBlankRoot)    { pass 4560i32; },
+        (RootKind.StatRoot)      { pass 80i32; },
+        (RootKind.TimerRoot)     { pass 256i32; },
+        (RootKind.SerialJoyRoot) { pass 256i32; },
+        (RootKind.MainRoot)      { pass 100000i32; }
+    }
+    pass 100000i32;
+};
+
+// Returns exact worst-case trip count for compiler-synthesized bounded micro-loops (`8` or `16`),
+// or `-1` for any general user backward loop whose trip count is not statically bounded at MIR level.
+func:known_microloop_trips = int32(string:lbl) never fails {
+    if ((raw str_starts(lbl, ".l_sh8")) || (raw str_starts(lbl, ".l_mull")) ||
+        (raw str_starts(lbl, ".l_divl")) || (raw str_starts(lbl, ".l_gepmul"))) {
+        pass 8i32;
+    }
+    if ((raw str_starts(lbl, ".l_sh16")) || (raw str_starts(lbl, ".l_m16")) ||
+        (raw str_starts(lbl, ".l_d16"))  || (raw str_starts(lbl, ".l_gepm16"))) {
+        pass 16i32;
+    }
+    pass -1i32;
+};
+
+// Computes conservative worst-case T-cycles of a single `Sm83Fn` body:
+//   - For `StatRoot`, each pre-Mode-0 wait loop (`.l_whb_*`) synchronizes with HBlank entry;
+//     the critical `80` T-cycle Mode-0 window checks every wait-to-wait span (from each wait
+//     to the next wait or end of function) and takes the worst-case (maximum) span cost.
+//   - Scans ALL `0 .. n` (searching labels `0 .. i`) so any general user loop BEFORE, AROUND/SPANNING,
+//     or AFTER `.l_whb_*` (or inside any pre-wait or post-wait callee) sets `has_unbounded_loop = true` (`A8`).
+//   - Multiplies per-item execution frequencies across nested bounded codegen micro-loops
+//     (`.l_sh8*`/`.l_mull*`/`.l_divl*`/`.l_gepmul*` = 8x; `.l_sh16*`/`.l_m16*`/`.l_d16*`/`.l_gepm16*` = 16x).
+func:compute_fn_self_cost = FnCostMemo(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnCostMemo>:callee_costs) never fails {
+    int64:n = sf.items.count;
+    int64:first_wait_end = 0i64;
+    List<int64>:span_starts = raw list_init::<int64>(4i64);
+    List<int64>:span_ends = raw list_init::<int64>(4i64);
+    if (sf.root == RootKind.StatRoot) {
+        int64:last_s = -1i64;
+        int64:wi = 0i64;
+        while (wi < n) decreases (n - wi) {
+            if (sf.items[wi].is_branch && (raw str_starts(sf.items[wi].target_label, ".l_whb_"))) {
+                if (last_s < 0i64) {
+                    first_wait_end = wi + 1i64;
+                } else {
+                    drop list_push(@span_starts, last_s);
+                    drop list_push(@span_ends, wi + 1i64);
+                }
+                last_s = wi + 1i64;
+            }
+            wi = wi + 1i64;
+        }
+        if (last_s < 0i64) {
+            drop list_push(@span_starts, 0i64);
+            drop list_push(@span_ends, n);
+        } else {
+            drop list_push(@span_starts, last_s);
+            drop list_push(@span_ends, n);
+        }
+    } else {
+        drop list_push(@span_starts, 0i64);
+        drop list_push(@span_ends, n);
+    }
+
+    List<int32>:mult = raw list_init::<int32>(n + 1i64);
+    int64:mi = 0i64;
+    while (mi < n) decreases (n - mi) {
+        drop list_push(@mult, 1i32);
+        mi = mi + 1i64;
+    }
+
+    bool:saw_unbounded = false;
+
+    // Pass 1 (`0 .. n`): check EVERY backward branch across the entire function (before, spanning, or after `.l_whb_*`)
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((sf.items[i].kind == Sm83ItemKind.Insn) && sf.items[i].is_branch && (raw str_starts(sf.items[i].target_label, ".l_"))) {
+            if (!((sf.root == RootKind.StatRoot) && (raw str_starts(sf.items[i].target_label, ".l_whb_")))) {
+                int64:lbl_pos = -1i64;
+                int64:li = 0i64;
+                while (li < i) decreases (i - li) {
+                    if ((sf.items[li].kind == Sm83ItemKind.Label) && string_equals(sf.items[li].text, sf.items[i].target_label)) {
+                        lbl_pos = li;
+                        break;
+                    }
+                    li = li + 1i64;
+                }
+                if (lbl_pos >= 0i64) {
+                    int32:trips = raw known_microloop_trips(sf.items[i].target_label);
+                    if (trips < 0i32) {
+                        saw_unbounded = true;
+                        trips = 100001i32;
+                    }
+                    int64:bi = lbl_pos;
+                    while (bi <= i) decreases (i + 1i64 - bi) {
+                        int64:prod = (mult[bi] => int64) * (trips => int64);
+                        if (prod > 100001i64) { prod = 100001i64; }
+                        mult[bi] = prod =>! int32;
+                        bi = bi + 1i64;
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+
+    // Check pre-wait (`0 .. first_wait_end`) callees for general user loops (`has_unbounded_loop`)
+    int64:pi = 0i64;
+    while (pi < first_wait_end) decreases (first_wait_end - pi) {
+        if ((sf.items[pi].kind == Sm83ItemKind.Insn) && sf.items[pi].is_call) {
+            int64:pci = 0i64;
+            while ((pci < all_fns.count) && (pci < callee_costs.count)) decreases (all_fns.count - pci) {
+                if (string_equals(all_fns[pci].asm_fn_sym, sf.items[pi].callee_sym)) {
+                    if (callee_costs[pci].has_unbounded_loop) {
+                        saw_unbounded = true;
+                    }
+                    break;
+                }
+                pci = pci + 1i64;
+            }
+        }
+        pi = pi + 1i64;
+    }
+
+    // Pass 2: sum weighted instruction and callee T-cycle costs per span (wait-to-wait on `StatRoot`)
+    int64:total64 = 0i64;
+    bool:dma = false;
+    int64:sp_i = 0i64;
+    while (sp_i < span_starts.count) decreases (span_starts.count - sp_i) {
+        int64:sp_cur = 0i64;
+        int64:sp_end = span_ends[sp_i];
+        i = span_starts[sp_i];
+        while (i < sp_end) decreases (sp_end - i) {
+            if (sf.items[i].kind == Sm83ItemKind.Insn) {
+                int64:w = mult[i] => int64;
+                sp_cur = sp_cur + ((sf.items[i].tcycles => int64) * w);
+                if (sf.items[i].triggers_oam_dma) {
+                    dma = true;
+                    if (w > 1i64) {
+                        sp_cur = sp_cur + ((w - 1i64) * 648i64);
+                    }
+                } else {
+                    if (sf.items[i].is_call) {
+                        int64:ci = 0i64;
+                        while ((ci < all_fns.count) && (ci < callee_costs.count)) decreases (all_fns.count - ci) {
+                            if (string_equals(all_fns[ci].asm_fn_sym, sf.items[i].callee_sym)) {
+                                sp_cur = sp_cur + ((callee_costs[ci].tcycles => int64) * w);
+                                if (callee_costs[ci].has_dma) {
+                                    dma = true;
+                                    if (w > 1i64) {
+                                        sp_cur = sp_cur + ((w - 1i64) * 648i64);
+                                    }
+                                }
+                                if (callee_costs[ci].has_unbounded_loop) {
+                                    saw_unbounded = true;
+                                }
+                                break;
+                            }
+                            ci = ci + 1i64;
+                        }
+                    }
+                }
+                if (sp_cur > 100000i64) { sp_cur = 100000i64; }
+            }
+            i = i + 1i64;
+        }
+        if (sp_cur > total64) { total64 = sp_cur; }
+        sp_i = sp_i + 1i64;
+    }
+
+    if (saw_unbounded) { total64 = 100000i64; }
+    pass FnCostMemo{
+        tcycles: total64 =>! int32,
+        has_dma: dma,
+        has_unbounded_loop: saw_unbounded
+    };
+};
+
+pub func:verify_all_wcet = WcetVerifyResult(
+    List<Sm83Fn>:sm83_fns,
+    List<Sm83Fn>:isr_wrappers,
+    bool:strict_wcet
+) never fails {
+    // Fixed-point propagate callee T-cycle costs up the acyclic call graph
+    List<FnCostMemo>:costs = raw list_init::<FnCostMemo>(sm83_fns.count + 1i64);
+    int64:i = 0i64;
+    while (i < sm83_fns.count) decreases (sm83_fns.count - i) {
+        drop list_push(@costs, FnCostMemo{ tcycles: 0i32, has_dma: false, has_unbounded_loop: false });
+        i = i + 1i64;
+    }
+
+    int64:passes = sm83_fns.count + 2i64;
+    int64:p = 0i64;
+    while (p < passes) decreases (passes - p) {
+        int64:fi = 0i64;
+        while (fi < sm83_fns.count) decreases (sm83_fns.count - fi) {
+            costs[fi] = raw compute_fn_self_cost(sm83_fns[fi], sm83_fns, costs);
+            fi = fi + 1i64;
+        }
+        p = p + 1i64;
+    }
+
+    List<WcetRow>:rows = raw list_init::<WcetRow>(isr_wrappers.count + 1i64);
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+    bool:all_ok = true;
+
+    int64:wi = 0i64;
+    while (wi < isr_wrappers.count) decreases (isr_wrappers.count - wi) {
+        FnCostMemo:wc = raw compute_fn_self_cost(isr_wrappers[wi], sm83_fns, costs);
+        int32:clamped_body = wc.tcycles;
+        if (clamped_body < 0i32) { clamped_body = 0i32; }
+        if (clamped_body > 100000i32) { clamped_body = 100000i32; }
+
+        IsrVerification:ver = raw verify_isr_contract(isr_wrappers[wi].root, 0u8, 0u8, clamped_body, wc.has_dma);
+        int32:bgt = raw root_budget_tcycles(isr_wrappers[wi].root);
+        bool:ok = ver.wcet_safe && (!wc.has_unbounded_loop);
+        if (!ok) {
+            if (strict_wcet) { all_ok = false; }
+            int32:dcode = 1002i32;
+            string:tag = "NITGB-VERIFY-002";
+            if (isr_wrappers[wi].root != RootKind.VBlankRoot) {
+                dcode = 1003i32;
+                tag = "NITGB-VERIFY-003";
+            }
+            string:msg = "";
+            if (wc.has_unbounded_loop) {
+                msg = string_concat(
+                    tag,
+                    string_concat(": ISR ", string_concat(isr_wrappers[wi].asm_fn_sym,
+                    string_concat(" contains a general user loop without a static MIR trip bound (budget ",
+                    string_concat(int_to_string(bgt => int64), " T-cycles)"))))
+                );
+            } else {
+                msg = string_concat(
+                    tag,
+                    string_concat(": ISR ", string_concat(isr_wrappers[wi].asm_fn_sym,
+                    string_concat(" worst-case ", string_concat(int_to_string(ver.total_tcycles => int64),
+                    string_concat(" T-cycles exceeds budget ", string_concat(int_to_string(bgt => int64), " T-cycles"))))))
+                );
+            }
+            drop list_push(@diags, raw make_diag(dcode, strict_wcet, isr_wrappers[wi].npk_file, 1i32, 1i32, 0i32, msg));
+        }
+
+        drop list_push(@rows, WcetRow{
+            root: isr_wrappers[wi].root,
+            entry_symbol: string_concat(isr_wrappers[wi].asm_fn_sym, ""),
+            wcet_tcycles: ver.total_tcycles,
+            budget_tcycles: bgt,
+            includes_oam_dma: wc.has_dma,
+            passed: ok,
+            critical_head: string_concat(isr_wrappers[wi].asm_fn_sym, "")
+        });
+        wi = wi + 1i64;
+    }
+
+    pass WcetVerifyResult{
+        all_passed: all_ok,
+        rows: move(rows),
+        diags: move(diags)
+    };
+};

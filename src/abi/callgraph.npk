@@ -1,0 +1,245 @@
+// callgraph.npk — 5-Root Preemption Call-Graph Builder & Recursion Rejector (Track D, WP-17)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:callgraph;
+
+use "../core/intern.npk".*;
+use "../core/manifest.npk".*;
+use "../core/span_fmt.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../ir/ll_reader.npk".*;
+
+pub fixed int32:ROOT_BIT_MAIN   = 1i32;
+pub fixed int32:ROOT_BIT_VBLANK = 2i32;
+pub fixed int32:ROOT_BIT_STAT   = 4i32;
+pub fixed int32:ROOT_BIT_TIMER  = 8i32;
+pub fixed int32:ROOT_BIT_SERJOY = 16i32;
+
+pub struct:CgNode = {
+    string:llvm_name;
+    int32:fn_idx;
+    int32:root_mask;     // Bitmask of `ROOT_BIT_*` reaching this function
+    int32:dag_depth;     // Topological max call depth from its root (>= 0)
+    List<int32>:callees; // Indices into `LlModule.fns`
+};
+
+pub struct:CallGraph = {
+    bool:acyclic;
+    int32:idx_init;
+    int32:idx_update;
+    int32:idx_vblank;
+    int32:idx_stat;
+    int32:idx_timer;
+    int32:idx_serial;
+    int32:idx_joypad;
+    List<CgNode>:nodes;
+    List<CompilerDiag>:diags;
+};
+
+pub func:is_hw_or_llvm_intrinsic = bool(string:sym) never fails {
+    if (raw str_starts(sym, "@llvm.")) { pass true; }
+    if (string_equals(sym, "@npk_trap") || string_equals(sym, "@npk_chain_reset")) { pass true; }
+    if ((raw find_sub_from(sym, ".nitgb_hw_", 0i64)) >= 0i64) { pass true; }
+    pass false;
+};
+
+pub func:find_fn_by_hook = int32(LlModule:m, string:hook_name) never fails {
+    if (hook_name.len == 0i64) { pass -1i32; }
+    string:dot_suf = string_concat(".", hook_name);
+    int64:i = 0i64;
+    while (i < m.fns.count) decreases (m.fns.count - i) {
+        string:nm = string_concat(m.fns[i].llvm_name, "");
+        if (string_equals(nm, string_concat("@", hook_name)) || (raw str_ends(nm, dot_suf))) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+pub func:find_fn_exact = int32(LlModule:m, string:llvm_sym) never fails {
+    int64:i = 0i64;
+    while (i < m.fns.count) decreases (m.fns.count - i) {
+        if (string_equals(m.fns[i].llvm_name, llvm_sym)) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+func:has_int_elem = bool(List<int32>:xs, int32:v) never fails {
+    int64:i = 0i64;
+    while (i < xs.count) decreases (xs.count - i) {
+        if (xs[i] == v) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+pub func:build_callgraph = CallGraph(LlModule:m, CartManifest:cm) never fails {
+    int64:n = m.fns.count;
+    List<CgNode>:nodes = raw list_init::<CgNode>(n + 1i64);
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+
+    int64:fi = 0i64;
+    while (fi < n) decreases (n - fi) {
+        List<int32>:callees = raw list_init::<int32>(4i64);
+        if (!(raw is_hw_or_llvm_intrinsic(m.fns[fi].llvm_name))) {
+            int64:bi = 0i64;
+            while (bi < m.fns[fi].blocks.count) decreases (m.fns[fi].blocks.count - bi) {
+                int64:ii = 0i64;
+                while (ii < m.fns[fi].blocks[bi].instrs.count) decreases (m.fns[fi].blocks[bi].instrs.count - ii) {
+                    if (m.fns[fi].blocks[bi].instrs[ii].op == LlOp.Call) {
+                        string:csym = string_concat(m.fns[fi].blocks[bi].instrs[ii].callee, "");
+                        if (!(raw is_hw_or_llvm_intrinsic(csym))) {
+                            int32:cidx = raw find_fn_exact(m, csym);
+                            if ((cidx >= 0i32) && (!(raw has_int_elem(callees, cidx)))) {
+                                drop list_push(@callees, cidx);
+                            }
+                        }
+                    }
+                    ii = ii + 1i64;
+                }
+                bi = bi + 1i64;
+            }
+        }
+        drop list_push(@nodes, CgNode{
+            llvm_name: string_concat(m.fns[fi].llvm_name, ""),
+            fn_idx: fi =>! int32,
+            root_mask: 0i32,
+            dag_depth: 0i32,
+            callees: move(callees)
+        });
+        fi = fi + 1i64;
+    }
+
+    int32:i_init   = raw find_fn_by_hook(m, cm.fn_init);
+    int32:i_update = raw find_fn_by_hook(m, cm.fn_update);
+    int32:i_vblank = raw find_fn_by_hook(m, cm.fn_vblank);
+    int32:i_stat   = raw find_fn_by_hook(m, cm.fn_stat);
+    int32:i_timer  = raw find_fn_by_hook(m, cm.fn_timer);
+    int32:i_serial = raw find_fn_by_hook(m, cm.fn_serial);
+    int32:i_joypad = raw find_fn_by_hook(m, cm.fn_joypad);
+
+    if (i_init >= 0i32)   { nodes[i_init => int64].root_mask   = nodes[i_init => int64].root_mask | ROOT_BIT_MAIN; }
+    if (i_update >= 0i32) { nodes[i_update => int64].root_mask = nodes[i_update => int64].root_mask | ROOT_BIT_MAIN; }
+    if (i_vblank >= 0i32) { nodes[i_vblank => int64].root_mask = nodes[i_vblank => int64].root_mask | ROOT_BIT_VBLANK; }
+    if (i_stat >= 0i32)   { nodes[i_stat => int64].root_mask   = nodes[i_stat => int64].root_mask | ROOT_BIT_STAT; }
+    if (i_timer >= 0i32)  { nodes[i_timer => int64].root_mask  = nodes[i_timer => int64].root_mask | ROOT_BIT_TIMER; }
+    if (i_serial >= 0i32) { nodes[i_serial => int64].root_mask = nodes[i_serial => int64].root_mask | ROOT_BIT_SERJOY; }
+    if (i_joypad >= 0i32) { nodes[i_joypad => int64].root_mask = nodes[i_joypad => int64].root_mask | ROOT_BIT_SERJOY; }
+
+    // Fixed-point propagation of `root_mask` and `dag_depth` (bounded by `n + 2` passes!
+    // If `dag_depth` still increases on pass `n + 1`, the call graph contains a cycle -> `UnsupportedRecursion`!)
+    bool:acyclic = true;
+    int64:max_passes = n + 2i64;
+    int64:p = 0i64;
+    while (p < max_passes) decreases (max_passes - p) {
+        bool:changed = false;
+        int64:u = 0i64;
+        while (u < n) decreases (n - u) {
+            int32:umask = nodes[u].root_mask;
+            int32:udep  = nodes[u].dag_depth;
+            int64:ec = nodes[u].callees.count;
+            int64:ei = 0i64;
+            while (ei < ec) decreases (ec - ei) {
+                int32:v = nodes[u].callees[ei];
+                if (v == (u =>! int32)) {
+                    acyclic = false;
+                }
+                int64:vi = v => int64;
+                int32:nmask = nodes[vi].root_mask | umask;
+                if (nmask != nodes[vi].root_mask) {
+                    nodes[vi].root_mask = nmask;
+                    changed = true;
+                }
+                if ((umask != 0i32) && ((udep + 1i32) > nodes[vi].dag_depth) && (nodes[vi].dag_depth <= (n =>! int32))) {
+                    nodes[vi].dag_depth = udep + 1i32;
+                    changed = true;
+                    if (p == (max_passes - 1i64)) {
+                        acyclic = false;
+                    }
+                }
+                ei = ei + 1i64;
+            }
+            u = u + 1i64;
+        }
+        if (!changed) { break; }
+        p = p + 1i64;
+    }
+
+    // A1: Refuse any direct call to a cartridge entry hook (depth-0 state pointer folding assumes crt0/ISR caller only)
+    int64:hu = 0i64;
+    while (hu < n) decreases (n - hu) {
+        int64:hei = 0i64;
+        while (hei < nodes[hu].callees.count) decreases (nodes[hu].callees.count - hei) {
+            int32:hv = nodes[hu].callees[hei];
+            bool:is_hook_target = (hv == i_init) || (hv == i_update) || (hv == i_vblank) ||
+                                  (hv == i_stat) || (hv == i_timer) || (hv == i_serial) || (hv == i_joypad);
+            if (is_hook_target && (hv >= 0i32) && (hv != (hu =>! int32))) {
+                drop list_push(@diags, CompilerDiag{
+                    code: 2002i32,
+                    is_error: true,
+                    file_path: string_concat(m.source_file, ""),
+                    line: 1i32,
+                    col: 1i32,
+                    asm_line: 0i32,
+                    message: string_concat(
+                        "NITGB-LOWER-002: Direct call to cartridge entry hook ",
+                        string_concat(nodes[hv => int64].llvm_name,
+                        string_concat(" from ", string_concat(nodes[hu].llvm_name, " is forbidden; entry hooks are invoked only by crt0/ISR vectors")))
+                    )
+                });
+            }
+            hei = hei + 1i64;
+        }
+        hu = hu + 1i64;
+    }
+
+    // Also catch self/mutual cycles among functions not reachable from roots
+    int64:u2 = 0i64;
+    while (u2 < n) decreases (n - u2) {
+        int64:ei2 = 0i64;
+        while (ei2 < nodes[u2].callees.count) decreases (nodes[u2].callees.count - ei2) {
+            int32:v2 = nodes[u2].callees[ei2];
+            if (v2 == (u2 =>! int32)) { acyclic = false; }
+            if (raw has_int_elem(nodes[v2 => int64].callees, u2 =>! int32)) { acyclic = false; }
+            ei2 = ei2 + 1i64;
+        }
+        u2 = u2 + 1i64;
+    }
+
+    if (!acyclic) {
+        drop list_push(@diags, CompilerDiag{
+            code: 2001i32,
+            is_error: true,
+            file_path: string_concat(m.source_file, ""),
+            line: 1i32,
+            col: 1i32,
+            asm_line: 0i32,
+            message: "Direct or mutual recursion detected in call graph; static-stack SM83 frames require an acyclic call DAG"
+        });
+    }
+
+    pass CallGraph{
+        acyclic: acyclic,
+        idx_init: i_init,
+        idx_update: i_update,
+        idx_vblank: i_vblank,
+        idx_stat: i_stat,
+        idx_timer: i_timer,
+        idx_serial: i_serial,
+        idx_joypad: i_joypad,
+        nodes: move(nodes),
+        diags: move(diags)
+    };
+};
+
+pub func:root_bit_to_kind = RootKind(int32:mask) never fails {
+    if ((mask & ROOT_BIT_VBLANK) != 0i32) { pass RootKind.VBlankRoot; }
+    if ((mask & ROOT_BIT_STAT) != 0i32)   { pass RootKind.StatRoot; }
+    if ((mask & ROOT_BIT_TIMER) != 0i32)  { pass RootKind.TimerRoot; }
+    if ((mask & ROOT_BIT_SERJOY) != 0i32) { pass RootKind.SerialJoyRoot; }
+    pass RootKind.MainRoot;
+};

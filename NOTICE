@@ -1,0 +1,23 @@
+nitgb — Pure-Nitpick DMG Game Boy SDK, LLVM-to-SM83 Compiler & Static Hardware Verifier
+Copyright 2026 shaglama and contributors
+Licensed under the Apache License, Version 2.0 (see root LICENSE)
+Made with Gemini 4 Carbon
+
+ Third-Party & Upstream Notices
+ ==============================
+
+ 1. Nitpick Standard Library Support Modules (`lib/nhash.npk`, `lib/nproc.npk`, `lib/nsys.npk`)
+    Bundled unmodified from the Nitpick compiler and runtime repository
+    (`alternative-intelligence-cp/nitpick`, `https://github.com/alternative-intelligence-cp/nitpick`,
+    commit `3f8b455`), licensed under the Apache License, Version 2.0:
+    https://www.apache.org/licenses/LICENSE-2.0
+
+ 2. DMG Hardware Register & Flag Naming Convention (`sdk/hw.npk`, `sdk/ppu.npk`, `sdk/oam.npk`, `sdk/joypad.npk`)
+    Constant names for Game Boy MMIO registers and bit flags (`R_LCDC`, `LCDCF_ON`, `LCDCF_*`,
+    `IEF_*`, `PADF_*`, `OAMF_*`) follow the `gbdev` community `hardware.inc` naming convention,
+    dedicated to the public domain under CC0 1.0 Universal (`https://github.com/gbdev/hardware.inc`).
+
+ 3. Redrawn 7x7 Single-Stroke Geometric Font (`sdk/font8x8.npk`)
+    All 64 glyphs (`0x20` `' '` through `0x5F` `'_'`, 512 bytes) in `K_NITGB_FONT8X8_1BPP` were
+    redrawn for `nitgb` inside a 7x7 cell (`bits 7..1`, `rows 0..6`, with `bit 0 == 0` and
+    `row 7 == 0` on every glyph). No third-party or OEM bitmap font data was copied.

@@ -1,0 +1,12 @@
+# Rung 3: Dual Scanline LYC STAT Split HUD (`StatRoot <= 80` T-Cycles Verified!)
+[cartridge]
+title = "LYC SPLIT HUD"
+entry = "main.npk"
+cartridge = "rom_only"
+rom_banks = 2
+tiny = true
+strict_wcet = true
+fn_init = "on_init"
+fn_update = "on_update"
+fn_vblank = "on_vblank"
+fn_stat = "on_stat"

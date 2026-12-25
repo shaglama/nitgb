@@ -1,0 +1,333 @@
+// test_isel_sm83.npk — Unit Suite for SM83 Instruction Selection, 16-Bit GEP Strides, 9-Bit MBC5 Banking, Signed Div/Rem, `Phi` Cycles & Branch Relaxation (WP-39)
+
+mod:test_isel_sm83;
+
+use "../../src/core/intern.npk".*;
+use "../../src/contracts/sm83_ir.npk".*;
+use "../../src/ir/ll_globals.npk".*;
+use "../../src/ir/ll_reader.npk".*;
+use "../../src/ir/ll_narrow.npk".*;
+use "../../src/abi/frame_alloc.npk".*;
+use "../../src/codegen/sm83_mir.npk".*;
+use "../../src/codegen/isel_alu_mem.npk".*;
+use "../../src/codegen/isel_intrinsic_rt.npk".*;
+use "../../src/codegen/phi_elim.npk".*;
+use "../../src/codegen/branch_relax.npk".*;
+use "../../src/compile_api.npk".*;
+
+func:items_contain = bool(List<Sm83Item>:items, string:needle) never fails {
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        if ((raw find_sub_from(items[i].text, needle, 0i64)) >= 0i64) {
+            pass true;
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    // 1. Two's-complement 16-bit offset `HL += (-2)` must emit `add a, $FE` + `adc a, $FF` (NEVER `adc a, $00`)
+    List<Sm83Item>:alu_out = raw list_init::<Sm83Item>(16i64);
+    drop emit_hl_add_imm16(@alu_out, -2i32, 1i32, 1i32);
+    if (!(raw items_contain(alu_out, "add a, $FE"))) { exit 10i32; }
+    if (!(raw items_contain(alu_out, "adc a, $FF"))) { exit 11i32; }
+
+    // 2. `SExt i8 -> i16` must compute high sign byte via `rlca` + `sbc a, a`
+    FnFrame:ff = FnFrame{
+        llvm_name: "@f",
+        asm_fn_sym: "f_f",
+        root: RootKind.MainRoot,
+        dag_depth: 0i32,
+        hram_bytes: 8i32,
+        wram_bytes: 0i32,
+        slots: raw list_init::<SlotBinding>(8i64)
+    };
+    drop list_push(@(ff.slots), SlotBinding{ ssa_name: "%x", asm_sym: "h_f_x", byte_size: 1i32, in_hram: true, is_alloca_buf: false, is_folded_state: false });
+    drop list_push(@(ff.slots), SlotBinding{ ssa_name: "%y", asm_sym: "h_f_y", byte_size: 1i32, in_hram: true, is_alloca_buf: false, is_folded_state: false });
+    drop list_push(@(ff.slots), SlotBinding{ ssa_name: "%w", asm_sym: "h_f_w", byte_size: 2i32, in_hram: true, is_alloca_buf: false, is_folded_state: false });
+    drop list_push(@(ff.slots), SlotBinding{ ssa_name: "%z", asm_sym: "h_f_z", byte_size: 2i32, in_hram: true, is_alloca_buf: false, is_folded_state: false });
+
+    LlInstr:sext_ins = LlInstr{
+        op: LlOp.SExt,
+        dst: "%w",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%x", bit_width: 8i32, out_of_i16_range: false },
+        b: raw op_none(),
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:sext_out = raw list_init::<Sm83Item>(16i64);
+    List<LlGlobal>:gls = raw list_init::<LlGlobal>(1i64);
+    int32:seq = 0i32;
+    if (!(raw isel_alu_or_mem(@sext_out, ff, gls, sext_ins, @seq))) { exit 12i32; }
+    if (!(raw items_contain(sext_out, "rlca"))) { exit 13i32; }
+    if (!(raw items_contain(sext_out, "sbc a, a"))) { exit 14i32; }
+
+    // 3. Monotonic fixed-point branch relaxation (`jr` > +127 B promotes to 3-byte `jp`, short `jr` stays 2-byte `jr`)
+    List<Sm83Item>:br_in = raw list_init::<Sm83Item>(160i64);
+    drop mir_emit_jr(@br_in, Sm83Cond.Z, ".l_near", 1i32, 1i32);
+    drop mir_emit_insn(@br_in, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+    drop mir_emit_label(@br_in, ".l_near", false, 1i32, 1i32);
+    drop mir_emit_jr(@br_in, Sm83Cond.NZ, ".l_far", 1i32, 1i32);
+    int32:k = 0i32;
+    while (k < 140i32) decreases (140i32 - k) {
+        drop mir_emit_insn(@br_in, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+        k = k + 1i32;
+    }
+    drop mir_emit_label(@br_in, ".l_far", false, 1i32, 1i32);
+
+    List<Sm83Item>:br_out = raw relax_branches_monotone(br_in);
+    if ((!br_out[0i64].is_rel_jr) || (br_out[0i64].byte_len != 2i32)) { exit 15i32; }
+    if (br_out[3i64].is_rel_jr || (br_out[3i64].byte_len != 3i32) || (!string_equals(br_out[3i64].text, "jp nz, .l_far"))) {
+        exit 16i32;
+    }
+
+    // 4. Signed `SDiv` & `SRem` (8-bit & 16-bit) must emit two's-complement sign extraction & negation (distinct from `UDiv`)
+    LlInstr:sdiv8_ins = LlInstr{
+        op: LlOp.SDiv,
+        dst: "%y",
+        dst_bits: 8i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%x", bit_width: 8i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Imm, imm: -3i32, sym: "", bit_width: 8i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:sdiv8_out = raw list_init::<Sm83Item>(64i64);
+    if (!(raw isel_shift_mul_div(@sdiv8_out, ff, gls, sdiv8_ins, @seq))) { exit 17i32; }
+    if (!(raw items_contain(sdiv8_out, "xor d"))) { exit 18i32; }
+    if (!(raw items_contain(sdiv8_out, "cpl"))) { exit 19i32; }
+    if (!(raw items_contain(sdiv8_out, ".l_divpos_"))) { exit 23i32; }
+
+    LlInstr:udiv8_ins = LlInstr{
+        op: LlOp.UDiv,
+        dst: "%y",
+        dst_bits: 8i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%x", bit_width: 8i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Imm, imm: 3i32, sym: "", bit_width: 8i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:udiv8_out = raw list_init::<Sm83Item>(64i64);
+    if (!(raw isel_shift_mul_div(@udiv8_out, ff, gls, udiv8_ins, @seq))) { exit 24i32; }
+    if (raw items_contain(udiv8_out, ".l_divpos_")) { exit 25i32; }
+
+    LlInstr:srem16_ins = LlInstr{
+        op: LlOp.SRem,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%w", bit_width: 16i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Imm, imm: -10i32, sym: "", bit_width: 16i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:srem16_out = raw list_init::<Sm83Item>(96i64);
+    if (!(raw isel_shift_mul_div(@srem16_out, ff, gls, srem16_ins, @seq))) { exit 20i32; }
+    if (!(raw items_contain(srem16_out, ".l_d16pbc_"))) { exit 21i32; }
+    if (!(raw items_contain(srem16_out, "sub b"))) { exit 22i32; }
+    if (!(raw items_contain(srem16_out, ".l_d16pde_"))) { exit 26i32; }
+    if (!(raw items_contain(srem16_out, ".l_d16pos_"))) { exit 27i32; }
+
+    // 5. `zext i16 300 to i64` and `sext i16 300 to i64` (value > 255 = `$012C`):
+    //    must become `LlOp.Move` 16->16 in `ll_narrow` AND preserve high byte `$01` (`ld hl, $012C`, never `ld h, $00`!)
+    string:widen_ir = "define i64 @widen300() {\nentry:\n  %u = zext i16 300 to i64\n  %s = sext i16 -300 to i64\n  %r = add i64 %u, %s\n  ret i64 %r\n}\n";
+    LlModule:wm = raw ll_narrow_module(raw ll_parse_module(widen_ir, "widen.npk"));
+    if ((wm.fns[0i64].blocks[0i64].instrs[0i64].op != LlOp.Move) || (wm.fns[0i64].blocks[0i64].instrs[1i64].op != LlOp.Move)) {
+        exit 28i32;
+    }
+
+    LlInstr:zext16_ins = LlInstr{
+        op: LlOp.ZExt,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Imm, imm: 300i32, sym: "", bit_width: 16i32, out_of_i16_range: false },
+        b: raw op_none(),
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:zext16_out = raw list_init::<Sm83Item>(16i64);
+    if (!(raw isel_alu_or_mem(@zext16_out, ff, gls, zext16_ins, @seq))) { exit 29i32; }
+    if (!(raw items_contain(zext16_out, "ld hl, $012C"))) { exit 30i32; }
+    if (raw items_contain(zext16_out, "ld h, $00")) { exit 31i32; }
+
+    // 6. Parallel-copy SSA `Phi` swap cycle (`(%x, %y) = (%y, %x)` on loop back-edge) must break cycle via `[h_phi_tmp_r0]`
+    string:phi_ir = "define i8 @phi_swap() {\nentry:\n  br label %loop\nloop:\n  %x = phi i8 [ 1, %entry ], [ %y, %loop ]\n  %y = phi i8 [ 2, %entry ], [ %x, %loop ]\n  br label %loop\n}\n";
+    LlModule:pm = raw ll_narrow_module(raw ll_parse_module(phi_ir, "phi.npk"));
+    List<Sm83Item>:phi_out = raw list_init::<Sm83Item>(24i64);
+    drop emit_phi_edge_copies(@phi_out, pm.fns[0i64], ff, gls, "loop", "loop", 1i32, 1i32);
+    if (!(raw items_contain(phi_out, "ldh [h_phi_tmp_r0], a"))) { exit 32i32; }
+    if (!(raw items_contain(phi_out, "ldh a, [h_phi_tmp_r0]"))) { exit 33i32; }
+    if (!(raw items_contain(phi_out, "ldh [h_f_x], a"))) { exit 34i32; }
+    if (!(raw items_contain(phi_out, "ldh [h_f_y], a"))) { exit 35i32; }
+
+    // 7. `A6` & R4-`C3`: 16-bit GEP stride `256` (`$0100`) and `300` (`$012C`) MUST emit `.l_gepm16_` + `ld bc, $0100` / `$012C`
+    //    (NEVER `ld c, $00`!), and stride `> 32767` MUST return `false`!
+    LlInstr:gep256_ins = LlInstr{
+        op: LlOp.Gep,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%w", bit_width: 16i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%x", bit_width: 8i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 256i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:gep256_out = raw list_init::<Sm83Item>(32i64);
+    if (!(raw isel_alu_or_mem(@gep256_out, ff, gls, gep256_ins, @seq))) { exit 48i32; }
+    if (!(raw items_contain(gep256_out, ".l_gepm16_"))) { exit 49i32; }
+    if (!(raw items_contain(gep256_out, "ld bc, $0100"))) { exit 50i32; }
+    if (raw items_contain(gep256_out, "ld c, $00")) { exit 51i32; }
+
+    LlInstr:gep300_ins = LlInstr{
+        op: LlOp.Gep,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%w", bit_width: 16i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%x", bit_width: 8i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 300i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:gep300_out = raw list_init::<Sm83Item>(32i64);
+    if (!(raw isel_alu_or_mem(@gep300_out, ff, gls, gep300_ins, @seq))) { exit 36i32; }
+    if (!(raw items_contain(gep300_out, ".l_gepm16_"))) { exit 37i32; }
+    if (!(raw items_contain(gep300_out, "ld bc, $012C"))) { exit 38i32; }
+
+    gep300_ins.gep_idx_scale = 40000i32;
+    List<Sm83Item>:gep_bad_out = raw list_init::<Sm83Item>(32i64);
+    if (raw isel_alu_or_mem(@gep_bad_out, ff, gls, gep300_ins, @seq)) { exit 39i32; }
+
+    // 8. `B2`: 16-bit `LlOp.Mul` MUST emit `.l_m16l_` (distinct from 8-bit `.l_mull_`)
+    LlInstr:mul16_ins = LlInstr{
+        op: LlOp.Mul,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%w", bit_width: 16i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Imm, imm: 7i32, sym: "", bit_width: 16i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:mul16_out = raw list_init::<Sm83Item>(32i64);
+    if (!(raw isel_shift_mul_div(@mul16_out, ff, gls, mul16_ins, @seq))) { exit 40i32; }
+    if (!(raw items_contain(mul16_out, ".l_m16l_"))) { exit 41i32; }
+    if (raw items_contain(mul16_out, ".l_mull_")) { exit 42i32; }
+
+    // 9. `A10`: 9-bit MBC5 cross-bank call to bank `300` (`$012C`) emits `ld bc, $012C`, `v_cur_rom_bank_hi`, & `$3000` latch!
+    string:mbc5_512_toml = "[package]\nname = \"b512\"\nentry = \"b512.npk\"\n[cartridge]\ntitle = \"MBC5 512\"\nmbc = \"mbc5\"\nrom_banks = 512\n";
+    string:mbc5_300_ir = "%GameState = type { i8 }\ndefine { i8, i32 } @npk.b512.romx_b300_far() {\nentry:\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 99, 0\n  ret { i8, i32 } %r\n}\ndefine { i32 } @npk.b512.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.b512.romx_b300_far()\n  %v = extractvalue { i8, i32 } %c, 0\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:mbc5_res = raw compile_ll_to_sm83(mbc5_300_ir, mbc5_512_toml, "b512.npk", "b512.asm");
+    if (!mbc5_res.ok) { exit 43i32; }
+    if ((raw find_sub_from(mbc5_res.asm_text, "ROMX, BANK[300]", 0i64)) < 0i64) { exit 44i32; }
+    if ((raw find_sub_from(mbc5_res.asm_text, "ld bc, $012C", 0i64)) < 0i64) { exit 45i32; }
+    if ((raw find_sub_from(mbc5_res.asm_text, "ld [$3000], a", 0i64)) < 0i64) { exit 46i32; }
+    if ((raw find_sub_from(mbc5_res.asm_text, "v_cur_rom_bank_hi::", 0i64)) < 0i64) { exit 47i32; }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

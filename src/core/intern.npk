@@ -1,0 +1,244 @@
+// intern.npk — Deterministic FNV-1a String Interner & Text Slicing Helpers (Track A, WP-01)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:intern;
+
+pub struct:Interner = {
+    List<string>:entries;
+    List<int32>:buckets;
+    int32:mask;
+};
+
+pub func:ascii_is_ws = bool(uint8:c) never fails {
+    if ((c == 32u8) || (c == 9u8) || (c == 10u8) || (c == 13u8)) { pass true; }
+    pass false;
+};
+
+pub func:slice_safe = string(string:s, int64:lo, int64:hi) never fails {
+    int64:a = lo;
+    int64:b = hi;
+    if (a < 0i64) { a = 0i64; }
+    if (b > s.len) { b = s.len; }
+    if (b <= a) { pass ""; }
+    pass (string_slice(s, a, b) ?| "");
+};
+
+pub func:trim_ascii = string(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:lo = 0i64;
+    int64:hi = b.len;
+    while (lo < hi) decreases (hi - lo) {
+        if (!(raw ascii_is_ws(b[lo]))) { break; }
+        lo = lo + 1i64;
+    }
+    while (hi > lo) decreases (hi - lo) {
+        if (!(raw ascii_is_ws(b[hi - 1i64]))) { break; }
+        hi = hi - 1i64;
+    }
+    pass (raw slice_safe(s, lo, hi));
+};
+
+pub func:str_starts = bool(string:s, string:prefix) never fails {
+    fixed uint8[]:sb = string_bytes(s);
+    fixed uint8[]:pb = string_bytes(prefix);
+    if (pb.len > sb.len) { pass false; }
+    int64:i = 0i64;
+    while (i < pb.len) decreases (pb.len - i) {
+        if (sb[i] != pb[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:str_ends = bool(string:s, string:suffix) never fails {
+    fixed uint8[]:sb = string_bytes(s);
+    fixed uint8[]:xb = string_bytes(suffix);
+    if (xb.len > sb.len) { pass false; }
+    int64:off = sb.len - xb.len;
+    int64:i = 0i64;
+    while (i < xb.len) decreases (xb.len - i) {
+        if (sb[off + i] != xb[i]) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:find_byte_from = int64(string:s, uint8:target, int64:start) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = start;
+    if (i < 0i64) { i = 0i64; }
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == target) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+pub func:find_sub_from = int64(string:s, string:needle, int64:start) never fails {
+    fixed uint8[]:sb = string_bytes(s);
+    fixed uint8[]:nb = string_bytes(needle);
+    int64:st = start;
+    if (st < 0i64) { st = 0i64; }
+    if (nb.len == 0i64) { pass st; }
+    if (nb.len > sb.len) { pass -1i64; }
+    int64:last = sb.len - nb.len;
+    int64:i = st;
+    while (i <= last) decreases (last + 1i64 - i) {
+        bool:ok = true;
+        int64:j = 0i64;
+        while (j < nb.len) decreases (nb.len - j) {
+            if (sb[i + j] != nb[j]) {
+                ok = false;
+                break;
+            }
+            j = j + 1i64;
+        }
+        if (ok) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// Exact checked signed 64-bit decimal parser covering the full `[INT64_MIN, INT64_MAX]` domain.
+// Sets `<-ok_out = false` on empty input, non-decimal characters, or signed 64-bit overflow (never silently returning 0 as valid).
+pub func:parse_i64_dec_checked = int64(string:s, bool->:ok_out) never fails {
+    string:t = raw trim_ascii(s);
+    fixed uint8[]:b = string_bytes(t);
+    if (b.len == 0i64) {
+        <-ok_out = false;
+        pass 0i64;
+    }
+    int64:i = 0i64;
+    bool:neg = false;
+    uint64:sign_bit = 1u64 << 63u64;
+    uint64:max_pos = sign_bit - 1u64;
+    uint64:max_mag = max_pos;
+    if (b[0i64] == 45u8) {
+        neg = true;
+        max_mag = sign_bit;
+        i = 1i64;
+    } else {
+        if (b[0i64] == 43u8) { i = 1i64; }
+    }
+    if (i >= b.len) {
+        <-ok_out = false;
+        pass 0i64;
+    }
+    uint64:max_div10 = max_mag / 10u64;
+    uint64:max_mod10 = max_mag % 10u64;
+    uint64:acc = 0u64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if ((c < 48u8) || (c > 57u8)) {
+            <-ok_out = false;
+            pass 0i64;
+        }
+        uint64:dig = (c - 48u8) => uint64;
+        if ((acc > max_div10) || ((acc == max_div10) && (dig > max_mod10))) {
+            <-ok_out = false;
+            pass 0i64;
+        }
+        acc = (acc * 10u64) + dig;
+        i = i + 1i64;
+    }
+    <-ok_out = true;
+    if (neg) {
+        if (acc == sign_bit) {
+            pass ((0i64 - (max_pos =>! int64)) - 1i64);
+        }
+        pass (0i64 - (acc =>! int64));
+    }
+    pass (acc =>! int64);
+};
+
+pub func:parse_i64_dec = int64(string:s, int64:fallback) never fails {
+    bool:ok = false;
+    int64:val = raw parse_i64_dec_checked(s, @ok);
+    if (!ok) { pass fallback; }
+    pass val;
+};
+
+func:hash_str = uint64(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    uint64:h = raw fnv_offset();
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        h = raw fnv_mix(h, b[i] => uint64);
+        i = i + 1i64;
+    }
+    pass h;
+};
+
+func:interner_rehash = NIL(Interner->:it, int32:new_cap) never fails {
+    drop list_clear(@(it.buckets));
+    int32:k = 0i32;
+    while (k < new_cap) decreases (new_cap - k) {
+        drop list_push(@(it.buckets), -1i32);
+        k = k + 1i32;
+    }
+    it.mask = new_cap - 1i32;
+    uint64:umask = it.mask =>! uint64;
+    int64:n = it.entries.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint64:h = raw hash_str(it.entries[i]);
+        int64:slot = (h & umask) =>! int64;
+        int32:probes = 0i32;
+        while (probes < new_cap) decreases (new_cap - probes) {
+            if ((raw list_get(@(it.buckets), slot)) < 0i32) {
+                it.buckets[slot] = i =>! int32;
+                break;
+            }
+            slot = (((slot + 1i64) =>! uint64) & umask) =>! int64;
+            probes = probes + 1i32;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:interner_new = Interner() never fails {
+    Interner:it = Interner{
+        entries: raw list_init::<string>(128i64),
+        buckets: raw list_init::<int32>(256i64),
+        mask: 255i32
+    };
+    drop list_push(@(it.entries), "");
+    drop interner_rehash(@it, 256i32);
+    pass it;
+};
+
+pub func:intern_str = int32(Interner->:it, string:s) never fails {
+    if (s.len == 0i64) { pass 0i32; }
+    int32:cap = it.mask + 1i32;
+    if (((it.entries.count =>! int32) * 2i32) >= cap) {
+        drop interner_rehash(it, cap * 2i32);
+        cap = it.mask + 1i32;
+    }
+    uint64:umask = it.mask =>! uint64;
+    uint64:h = raw hash_str(s);
+    int64:slot = (h & umask) =>! int64;
+    int32:probes = 0i32;
+    while (probes < cap) decreases (cap - probes) {
+        int32:cur = raw list_get(@(it.buckets), slot);
+        if (cur < 0i32) {
+            int32:nid = it.entries.count =>! int32;
+            drop list_push(@(it.entries), string_concat(s, ""));
+            it.buckets[slot] = nid;
+            pass nid;
+        }
+        if (string_equals(it.entries[cur => int64], s)) {
+            pass cur;
+        }
+        slot = (((slot + 1i64) =>! uint64) & umask) =>! int64;
+        probes = probes + 1i32;
+    }
+    pass 0i32;
+};
+
+pub func:intern_lookup = string(Interner->:it, int32:id) never fails {
+    if ((id <= 0i32) || ((id => int64) >= it.entries.count)) {
+        pass "";
+    }
+    pass string_concat(it.entries[id => int64], "");
+};

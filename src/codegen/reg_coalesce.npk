@@ -1,0 +1,102 @@
+// reg_coalesce.npk — SM83 Back-to-Back Static-Slot Store/Reload Coalescer & Fallthrough Branch Elider (Track E, WP-30)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:reg_coalesce;
+
+use "../core/intern.npk".*;
+use "./sm83_mir.npk".*;
+
+func:is_static_slot_addr = bool(string:addr) never fails {
+    pass ((raw str_starts(addr, "v_")) || (raw str_starts(addr, "h_")));
+};
+
+func:extract_store_a_addr = string(string:insn_txt) never fails {
+    if ((raw str_starts(insn_txt, "ld [")) && (raw str_ends(insn_txt, "], a"))) {
+        string:ad = raw slice_safe(insn_txt, 4i64, insn_txt.len - 4i64);
+        if (raw is_static_slot_addr(ad)) { pass ad; }
+    }
+    if ((raw str_starts(insn_txt, "ldh [")) && (raw str_ends(insn_txt, "], a"))) {
+        string:ad2 = raw slice_safe(insn_txt, 5i64, insn_txt.len - 4i64);
+        if (raw is_static_slot_addr(ad2)) { pass ad2; }
+    }
+    pass "";
+};
+
+func:extract_load_a_addr = string(string:insn_txt) never fails {
+    if ((raw str_starts(insn_txt, "ld a, [")) && (raw str_ends(insn_txt, "]"))) {
+        string:ad = raw slice_safe(insn_txt, 7i64, insn_txt.len - 1i64);
+        if (raw is_static_slot_addr(ad)) { pass ad; }
+    }
+    if ((raw str_starts(insn_txt, "ldh a, [")) && (raw str_ends(insn_txt, "]"))) {
+        string:ad2 = raw slice_safe(insn_txt, 8i64, insn_txt.len - 1i64);
+        if (raw is_static_slot_addr(ad2)) { pass ad2; }
+    }
+    pass "";
+};
+
+pub func:coalesce_sm83_items = List<Sm83Item>(List<Sm83Item>:items) never fails {
+    List<Sm83Item>:out = raw list_init::<Sm83Item>(items.count + 1i64);
+    string:a_holds_addr = "";
+
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        Sm83ItemKind:k = items[i].kind;
+        if (k == Sm83ItemKind.Label) {
+            a_holds_addr = "";
+        }
+
+        // 1. Elide unconditional `jr .l_next` immediately preceding `.l_next:`!
+        if ((k == Sm83ItemKind.Insn) && items[i].is_branch && (items[i].cond == Sm83Cond.Always)) {
+            if (((i + 1i64) < items.count) && (items[i + 1i64].kind == Sm83ItemKind.Label)) {
+                if (string_equals(items[i].target_label, items[i + 1i64].text)) {
+                    a_holds_addr = "";
+                    i = i + 1i64;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Elide redundant `ld[h] a, [v_sym]` immediately after `ld[h] [v_sym], a` when `A` was untouched!
+        if (k == Sm83ItemKind.Insn) {
+            string:ld_addr = raw extract_load_a_addr(items[i].text);
+            if ((ld_addr.len > 0i64) && (a_holds_addr.len > 0i64) && string_equals(ld_addr, a_holds_addr)) {
+                i = i + 1i64;
+                continue;
+            }
+            string:st_addr = raw extract_store_a_addr(items[i].text);
+            if (st_addr.len > 0i64) {
+                a_holds_addr = move(st_addr);
+            } else {
+                // Any store through `[hl]`, write to `A`, call, branch, or return invalidates `a_holds_addr`
+                if (string_equals(items[i].text, "ld [hl], a") || string_equals(items[i].text, "ld [hl+], a") ||
+                    ((items[i].clob_mask & 1u8) != 0u8) || items[i].is_call || items[i].is_branch || items[i].is_ret) {
+                    a_holds_addr = "";
+                }
+            }
+        }
+
+        drop list_push(@out, Sm83Item{
+            kind: items[i].kind,
+            text: string_concat(items[i].text, ""),
+            global_export: items[i].global_export,
+            byte_len: items[i].byte_len,
+            tcycles: items[i].tcycles,
+            clob_mask: items[i].clob_mask,
+            push_pair_mask: items[i].push_pair_mask,
+            pop_pair_mask: items[i].pop_pair_mask,
+            is_branch: items[i].is_branch,
+            is_rel_jr: items[i].is_rel_jr,
+            cond: items[i].cond,
+            target_label: string_concat(items[i].target_label, ""),
+            is_call: items[i].is_call,
+            callee_sym: string_concat(items[i].callee_sym, ""),
+            is_ret: items[i].is_ret,
+            is_reti: items[i].is_reti,
+            triggers_oam_dma: items[i].triggers_oam_dma,
+            dbg_line: items[i].dbg_line,
+            dbg_col: items[i].dbg_col
+        });
+        i = i + 1i64;
+    }
+    pass out;
+};

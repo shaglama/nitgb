@@ -1,0 +1,12 @@
+# Rung 4: 4-Channel DMG APU Chiptune, `Ch3WaveLock` & `rNR30 = $00` Silence
+[cartridge]
+title = "CHIPTUNE APU"
+entry = "main.npk"
+cartridge = "rom_only"
+rom_banks = 2
+tiny = true
+strict_wcet = true
+fn_init = "on_init"
+fn_update = "on_update"
+fn_vblank = "on_vblank"
+fn_timer = "on_timer"

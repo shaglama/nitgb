@@ -1,0 +1,372 @@
+// entities.npk — 16-Bit Camera/Entity Physics, Catwalk Drop, HP<=5 Clamp & Explosion FSM (Rung 6, WP-46)
+// CARBON CORE: NITPICK EDITION — Made with Gemini 4 Carbon
+
+mod:entities;
+
+use "../../sdk/lib.npk".*;
+use "./sectors.npk".*;
+use "./audio.npk".*;
+
+pub fixed uint8:MODE_PLAY     = 0u8;
+pub fixed uint8:MODE_DIAG     = 1u8;
+pub fixed uint8:MODE_GAMEOVER = 2u8;
+pub fixed uint8:MODE_VICTORY  = 3u8;
+
+pub struct:CarbonGameState = {
+    uint8:world_scx;      // Offset 0: read directly by `$0048` `on_stat` in 68 T-cycles (<= 80 T!)
+    uint8:timer_ticks;    // Offset 1: incremented by `$0050` `on_timer` (AF-safe!)
+    uint8:mode;           // `MODE_PLAY`, `MODE_DIAG`, `MODE_GAMEOVER`, `MODE_VICTORY`
+    uint8:hp;             // Strictly clamped `0..5` (`r_hp5` invariant — Bug #6 fix!)
+    uint8:sector;         // `0..3` (Sectors 1..4)
+    JoyState:joy;         // Includes `jet_armed` button-release latch (Bug #2 fix!)
+    Bcd6:score;
+    int16:player_wx;      // 16-bit world X (`8..496` — Bug #3 fix!)
+    uint8:player_y;       // Screen Y (`24..104`, catwalk at `64`, deck at `104`)
+    int8:player_vy;
+    uint8:facing_left;    // `1` -> `OAMF_XFLIP` with automatic tile column swap (Bug #5 fix!)
+    uint8:invuln;
+    uint8:shot_active;
+    int16:shot_wx;
+    uint8:shot_y;
+    int8:shot_dx;
+    uint8:drone0_alive;
+    int16:drone0_wx;
+    int8:drone0_dx;
+    uint8:drone1_alive;
+    int16:drone1_wx;
+    uint8:boss_hp;
+    uint8:expl_timer;     // Multi-frame explosion burst (`> 0` renders `TILE_EXPL_A`/`TILE_EXPL_B`)
+    int16:expl_wx;
+    uint8:expl_y;
+    int16:cam_x;
+    uint8:bgm_div;
+    uint8:bgm_step;
+};
+
+// Enforces `hp <= 5` under all heals, sector clears, and spawns (CARBON CORE Bug #6 fix!)
+pub func:clamp_hp5 = uint8(uint8:raw_hp) never fails {
+    if (raw_hp > 5u8) { pass 5u8; }
+    pass raw_hp;
+};
+
+pub func:spawn_sector_entities = NIL(CarbonGameState->:s, uint8:sec) never fails {
+    s.sector = sec & 3u8;
+    s.drone0_alive = 1u8;
+    s.drone0_wx = raw romx_b1_sector_drone_anchor(s.sector); // Spans X=248..256 right-edge boundary!
+    s.drone0_dx = 1i8;
+    s.drone1_alive = 1u8;
+    s.drone1_wx = 140i16;
+    if (s.sector == 3u8) {
+        s.boss_hp = 6u8;
+    } else {
+        s.boss_hp = 0u8;
+    }
+    pass NIL;
+};
+
+pub func:reset_carbon_run = NIL(CarbonGameState->:s) never fails {
+    s.world_scx = 0u8;
+    s.mode = MODE_PLAY;
+    s.hp = 5u8;
+    drop joy_reset(@(s.joy));
+    drop bcd6_reset(@(s.score));
+    s.player_wx = 40i16;
+    s.player_y = 64u8; // Start on catwalk so Down+A catwalk drop is immediately testable!
+    s.player_vy = 0i8;
+    s.facing_left = 0u8;
+    s.invuln = 0u8;
+    s.shot_active = 0u8;
+    s.shot_wx = 0i16;
+    s.shot_y = 0u8;
+    s.shot_dx = 4i8;
+    s.expl_timer = 0u8;
+    s.expl_wx = 0i16;
+    s.expl_y = 0u8;
+    s.cam_x = 0i16;
+    s.bgm_div = 0u8;
+    s.bgm_step = 0u8;
+    drop spawn_sector_entities(s, 0u8);
+    drop ppu_restore_default_palettes();
+    pass NIL;
+};
+
+// Projects 16-bit world X (`ent_wx`) against 16-bit camera (`cam_x`) using signed 16-bit subtraction
+// (`$0100 - $0008 == 248`, `$0105 + (-1) == $0104`) and hides off-screen sprites cleanly (Bug #3 fix!).
+func:render_pair16_world = NIL(
+    uint8:first_slot,
+    int16:ent_wx,
+    int16:cam_x,
+    uint8:screen_y,
+    uint8:left_tile,
+    uint8:right_tile,
+    uint8:attr
+) never fails {
+    if (first_slot >= 39u8) { pass NIL; }
+    int16:rel_x = ent_wx -% cam_x;
+    if ((rel_x >= 0i16) && (rel_x <= 152i16)) {
+        drop oam_put_pair16(first_slot, (rel_x =>! uint8), screen_y, left_tile, right_tile, attr);
+    } else {
+        drop oam_hide(first_slot);
+        drop oam_hide(first_slot + 1u8);
+    }
+    pass NIL;
+};
+
+func:abs_diff_i16 = int16(int16:a, int16:b) never fails {
+    if (a >= b) { pass (a -% b); }
+    pass (b -% a);
+};
+
+pub func:romx_b3_step_carbon_gameplay = NIL(CarbonGameState->:s) never fails {
+    uint8:held = raw joy_poll_hw();
+    drop joy_update(@(s.joy), held);
+
+    // 1. Hardware Diagnostic Sub-Screen toggle on `Select` (`PaletteGuard` prevents Bug #7 `$D0` leak!)
+    if ((s.joy.pressed & PADF_SELECT) != 0u8) {
+        if (s.mode == MODE_PLAY) {
+            s.mode = MODE_DIAG;
+            drop carbon_audio_silence(); // Bug #4 fix: silence CH3 Wave DAC (`rNR30 = 0`)!
+            PaletteGuard:pg = raw ppu_push_palettes(27u8, 208u8, 208u8);
+            // Hold inverted diagnostic palettes while `mode == MODE_DIAG`; `ppu_restore_default_palettes` restores `$E4/$E0/$C0` on exit!
+            discard(pg);
+            pass NIL;
+        } else {
+            if (s.mode == MODE_DIAG) {
+                s.mode = MODE_PLAY;
+                drop ppu_restore_default_palettes(); // Bug #7 fix: restores `rOBP0 = $E0`!
+                pass NIL;
+            }
+        }
+    }
+
+    if (s.mode == MODE_DIAG) {
+        pass NIL;
+    }
+
+    // 2. Game Over / Victory restart on `Start`
+    if ((s.mode == MODE_GAMEOVER) || (s.mode == MODE_VICTORY)) {
+        if ((s.joy.pressed & PADF_START) != 0u8) {
+            drop reset_carbon_run(s);
+        }
+        pass NIL;
+    }
+
+    // 3. Banked 4-channel APU BGM sequencer (`ROMX, BANK[2]` via `f_nitgb_bcall`)
+    uint8:packed_bgm = raw romx_b2_audio_step_bgm(s.bgm_div, s.bgm_step);
+    s.bgm_div  = packed_bgm & 15u8;
+    s.bgm_step = (packed_bgm >> 4u8) & 7u8;
+
+    if (s.invuln > 0u8) {
+        s.invuln = s.invuln - 1u8;
+    }
+    if (s.expl_timer > 0u8) {
+        s.expl_timer = s.expl_timer - 1u8;
+    }
+
+    // 4. Horizontal 16-bit movement (`player_wx` spans `16..488`, crossing `248..256` smoothly!)
+    if ((s.joy.held & PADF_RIGHT) != 0u8) {
+        s.facing_left = 0u8;
+        if (s.player_wx < 488i16) {
+            s.player_wx = s.player_wx +% 2i16;
+        }
+    }
+    if ((s.joy.held & PADF_LEFT) != 0u8) {
+        s.facing_left = 1u8;
+        if (s.player_wx > 16i16) {
+            s.player_wx = s.player_wx -% 2i16;
+        }
+    }
+
+    // 5. One-way catwalk drop (`Down + A` at `Y == 64`) & `jet_armed` button-release latch (Bug #2 fix!)
+    bool:on_catwalk = (s.player_y == 64u8) && (s.player_vy >= 0i8);
+    if (raw joy_try_catwalk_drop(@(s.joy), on_catwalk)) {
+        // Drop +5 pixels (`64 -> 69`, past 4-px snap window `64..67`) and keep jetpack disarmed until `A` is released!
+        s.player_y = 69u8;
+        s.player_vy = 2i8;
+    } else {
+        // Jetpack hover/thrust ONLY fires when `s.joy.jet_armed` is true!
+        if (((s.joy.held & PADF_A) != 0u8) && s.joy.jet_armed) {
+            if (s.player_vy > -3i8) {
+                s.player_vy = s.player_vy - 1i8;
+            }
+        } else {
+            if (s.player_vy < 4i8) {
+                s.player_vy = s.player_vy + 1i8;
+            }
+        }
+
+        int16:ny = (s.player_y => int16) +% (s.player_vy => int16);
+        if (ny < 24i16) {
+            ny = 24i16;
+            s.player_vy = 0i8;
+        }
+        // Catwalk landing snap window (`64..67`) when descending without holding `Down`
+        if ((s.player_vy >= 0i8) && ((s.joy.held & PADF_DOWN) == 0u8) && (s.player_y <= 64u8) && (ny >= 64i16) && (ny <= 68i16)) {
+            ny = 64i16;
+            s.player_vy = 0i8;
+        }
+        if (ny >= 104i16) {
+            ny = 104i16;
+            s.player_vy = 0i8;
+        }
+        s.player_y = ny =>! uint8;
+    }
+
+    // 6. Smooth 16-bit camera tracking (`cam_x in 0..352`, `world_scx = low8(cam_x)`)
+    int16:target_cam = s.player_wx -% 64i16;
+    if (target_cam < 0i16) { target_cam = 0i16; }
+    if (target_cam > 352i16) { target_cam = 352i16; }
+    s.cam_x = target_cam;
+    s.world_scx = (target_cam & 255i16) =>! uint8;
+
+    // 7. Plasma blaster (`B` button fires left or right!)
+    if (((s.joy.pressed & PADF_B) != 0u8) && (s.shot_active == 0u8)) {
+        s.shot_active = 1u8;
+        s.shot_y = s.player_y;
+        if (s.facing_left != 0u8) {
+            s.shot_wx = s.player_wx -% 6i16;
+            s.shot_dx = -5i8;
+        } else {
+            s.shot_wx = s.player_wx +% 12i16;
+            s.shot_dx = 5i8;
+        }
+        drop sfx_plasma_fire();
+    }
+
+    if (s.shot_active != 0u8) {
+        s.shot_wx = s.shot_wx +% (s.shot_dx => int16);
+        int16:srel = s.shot_wx -% s.cam_x;
+        if ((srel < -8i16) || (srel > 164i16)) {
+            s.shot_active = 0u8;
+        }
+    }
+
+    // 8. Patrol Drone #0 (patrols `236..268` directly across the `X = 248..256` 16-bit boundary!)
+    if (s.drone0_alive != 0u8) {
+        s.drone0_wx = s.drone0_wx +% (s.drone0_dx => int16);
+        if (s.drone0_wx >= 268i16) { s.drone0_dx = -1i8; }
+        if (s.drone0_wx <= 236i16) { s.drone0_dx = 1i8; }
+
+        if ((s.shot_active != 0u8) && ((raw abs_diff_i16(s.shot_wx, s.drone0_wx)) <= 12i16)) {
+            if ((s.shot_y >= 88u8) && (s.shot_y <= 112u8)) {
+                s.drone0_alive = 0u8;
+                s.shot_active = 0u8;
+                s.expl_timer = 14u8;
+                s.expl_wx = s.drone0_wx;
+                s.expl_y = 104u8;
+                s.hp = raw clamp_hp5(s.hp + 1u8); // Energy drop clamped strictly to `<= 5`!
+                drop bcd6_add(@(s.score), 1u8, 5u8, 0u8); // +150 pts
+                drop sfx_explosion();
+            }
+        }
+        if ((s.drone0_alive != 0u8) && (s.invuln == 0u8) && ((raw abs_diff_i16(s.player_wx, s.drone0_wx)) <= 10i16) && (s.player_y >= 92u8)) {
+            s.invuln = 36u8;
+            drop sfx_player_hit();
+            if (s.hp > 1u8) {
+                s.hp = raw clamp_hp5(s.hp - 1u8);
+            } else {
+                s.hp = 0u8;
+                s.mode = MODE_GAMEOVER;
+                drop carbon_audio_silence(); // Bug #4 fix: no hanging CH3 bass note on Game Over!
+                pass NIL;
+            }
+        }
+    }
+
+    // 9. Catwalk Sentinel Drone #1 (`Y = 64`, `WX = 140`)
+    if (s.drone1_alive != 0u8) {
+        if ((s.shot_active != 0u8) && ((raw abs_diff_i16(s.shot_wx, s.drone1_wx)) <= 12i16) && (s.shot_y <= 76u8)) {
+            s.drone1_alive = 0u8;
+            s.shot_active = 0u8;
+            s.expl_timer = 14u8;
+            s.expl_wx = s.drone1_wx;
+            s.expl_y = 64u8;
+            s.hp = raw clamp_hp5(s.hp + 1u8); // Strictly clamped `<= 5`!
+            drop bcd6_add(@(s.score), 1u8, 0u8, 0u8); // +100 pts
+            drop sfx_explosion();
+        }
+    }
+
+    // 10. Sector progression (`0 -> 1 -> 2 -> 3`) & Sector 4 Carbon Core Boss!
+    if (s.sector == 3u8) {
+        if ((s.boss_hp > 0u8) && (s.shot_active != 0u8) && ((raw abs_diff_i16(s.shot_wx, 440i16)) <= 16i16)) {
+            s.shot_active = 0u8;
+            s.expl_timer = 12u8;
+            s.expl_wx = 440i16;
+            s.expl_y = 88u8;
+            drop bcd6_add(@(s.score), 2u8, 5u8, 0u8);
+            drop sfx_explosion();
+            if (s.boss_hp > 1u8) {
+                s.boss_hp = s.boss_hp - 1u8;
+            } else {
+                s.boss_hp = 0u8;
+                s.mode = MODE_VICTORY;
+                drop carbon_audio_silence(); // Bug #4 fix on Victory too!
+                pass NIL;
+            }
+        }
+    } else {
+        if (s.player_wx >= 480i16) {
+            s.player_wx = 24i16;
+            s.cam_x = 0i16;
+            s.world_scx = 0u8;
+            drop bcd6_add(@(s.score), 5u8, 0u8, 0u8);
+            drop spawn_sector_entities(s, s.sector + 1u8);
+        }
+    }
+
+    // 11. Populate Shadow OAM (`v_shadow_oam` at `$C000`)
+    uint8:pattr = 0u8;
+    if (s.facing_left != 0u8) { pattr = OAMF_XFLIP; }
+    if ((s.invuln & 2u8) != 0u8) { pattr = pattr | OAMF_PAL1; }
+    drop render_pair16_world(0u8, s.player_wx, s.cam_x, s.player_y, TILE_HERO_L, TILE_HERO_R, pattr);
+
+    if (s.drone0_alive != 0u8) {
+        uint8:dattr = 0u8;
+        if (s.drone0_dx < 0i8) { dattr = OAMF_XFLIP; }
+        drop render_pair16_world(2u8, s.drone0_wx, s.cam_x, 104u8, TILE_DRONE_L, TILE_DRONE_R, dattr);
+    } else {
+        drop oam_hide(2u8);
+        drop oam_hide(3u8);
+    }
+
+    if (s.drone1_alive != 0u8) {
+        drop render_pair16_world(4u8, s.drone1_wx, s.cam_x, 64u8, TILE_DRONE_L, TILE_DRONE_R, 0u8);
+    } else {
+        drop oam_hide(4u8);
+        drop oam_hide(5u8);
+    }
+
+    if (s.shot_active != 0u8) {
+        int16:srx = s.shot_wx -% s.cam_x;
+        if ((srx >= 0i16) && (srx < 160i16)) {
+            drop oam_put_8x8(6u8, (srx =>! uint8), s.shot_y, TILE_PLASMA, 0u8);
+        } else {
+            drop oam_hide(6u8);
+        }
+    } else {
+        drop oam_hide(6u8);
+    }
+
+    if (s.expl_timer > 0u8) {
+        int16:erx = s.expl_wx -% s.cam_x;
+        if ((erx >= 0i16) && (erx < 160i16)) {
+            uint8:etile = TILE_EXPL_A;
+            if (s.expl_timer <= 7u8) { etile = TILE_EXPL_B; }
+            drop oam_put_8x8(7u8, (erx =>! uint8), s.expl_y, etile, OAMF_PAL1);
+        } else {
+            drop oam_hide(7u8);
+        }
+    } else {
+        drop oam_hide(7u8);
+    }
+
+    if ((s.sector == 3u8) && (s.boss_hp > 0u8)) {
+        drop render_pair16_world(8u8, 440i16, s.cam_x, 88u8, TILE_DRONE_L, TILE_DRONE_R, OAMF_PAL1);
+    } else {
+        drop oam_hide(8u8);
+        drop oam_hide(9u8);
+    }
+
+    pass NIL;
+};

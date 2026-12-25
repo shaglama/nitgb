@@ -1,0 +1,85 @@
+// joypad.npk — Matrix-Debounced DMG Joypad & `jet_armed` One-Way Drop Latch (Track B, WP-09)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+// Encodes the exact button-release re-arm latch fixing CARBON CORE Bug #2 (`Down+A` catwalk drop).
+
+mod:joypad;
+
+use "./hw.npk".*;
+
+pub fixed uint8:PADF_RIGHT  = 1u8;
+pub fixed uint8:PADF_LEFT   = 2u8;
+pub fixed uint8:PADF_UP     = 4u8;
+pub fixed uint8:PADF_DOWN   = 8u8;
+pub fixed uint8:PADF_A      = 16u8;
+pub fixed uint8:PADF_B      = 32u8;
+pub fixed uint8:PADF_SELECT = 64u8;
+pub fixed uint8:PADF_START  = 128u8;
+
+pub struct:JoyState = {
+    uint8:held;
+    uint8:pressed;
+    uint8:released;
+    bool:jet_armed; // Disarmed on `Down+A` drop-through; re-armed ONLY once `A` is released!
+};
+
+pub func:joy_init = JoyState() never fails {
+    pass JoyState{ held: 0u8, pressed: 0u8, released: 0u8, jet_armed: true };
+};
+
+pub func:joy_reset = NIL(JoyState->:j) never fails {
+    j.held = 0u8;
+    j.pressed = 0u8;
+    j.released = 0u8;
+    j.jet_armed = true;
+    pass NIL;
+};
+
+// Reads both `$20` (D-pad) and `$10` (Buttons) rows of `rP1` (`$FF00`) with stabilization reads,
+// returning active-high bitmask (`PADF_START..PADF_RIGHT`).
+pub func:joy_poll_hw = uint8() never fails {
+    drop nitgb_hw_mmio_write(R_P1, 32u8); // $20 select D-pad
+    discard(raw nitgb_hw_mmio_read(R_P1));
+    uint8:dpad = ((raw nitgb_hw_mmio_read(R_P1)) ^ 255u8) & 15u8;
+
+    drop nitgb_hw_mmio_write(R_P1, 16u8); // $10 select A/B/Select/Start
+    discard(raw nitgb_hw_mmio_read(R_P1));
+    uint8:btns = (((raw nitgb_hw_mmio_read(R_P1)) ^ 255u8) & 15u8) << 4u8;
+
+    drop nitgb_hw_mmio_write(R_P1, 48u8); // $30 deselect matrix lines
+    pass (dpad | btns);
+};
+
+pub func:joy_step = JoyState(JoyState:prev, uint8:now_held) never fails {
+    uint8:pr = now_held & (prev.held ^ 255u8);
+    uint8:rl = prev.held & (now_held ^ 255u8);
+    bool:armed = prev.jet_armed;
+    if ((now_held & PADF_A) == 0u8) {
+        armed = true;
+    }
+    pass JoyState{ held: now_held, pressed: pr, released: rl, jet_armed: armed };
+};
+
+pub func:joy_update = NIL(JoyState->:j, uint8:now_held) never fails {
+    uint8:prev_held = j.held;
+    j.pressed = now_held & (prev_held ^ 255u8);
+    j.released = prev_held & (now_held ^ 255u8);
+    j.held = now_held;
+    if ((now_held & PADF_A) == 0u8) {
+        j.jet_armed = true;
+    }
+    pass NIL;
+};
+
+// One-way catwalk drop helper (CARBON CORE Bug #2):
+// When standing on a thin catwalk (`on_catwalk`) and pressing `Down + A`, drops `5` pixels
+// (past the 4-pixel floor snap window!) and disarms `jet_armed` until `A` is released so holding `A`
+// for 4+ frames never lifts the player back onto the catwalk!
+pub func:joy_try_catwalk_drop = bool(JoyState->:j, bool:on_catwalk) never fails {
+    bool:down_held = ((j.held & PADF_DOWN) != 0u8);
+    bool:a_trig    = ((j.pressed & PADF_A) != 0u8);
+    if (on_catwalk && down_held && a_trig) {
+        j.jet_armed = false;
+        pass true;
+    }
+    pass false;
+};

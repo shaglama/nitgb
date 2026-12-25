@@ -1,0 +1,101 @@
+// pool.npk — Safe Handle-Indexed Bump Pool & Balanced String Builder (Track A, WP-01)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// 100% `--extra-picky=no-wildx` (zero wild pointers; backed by prelude `List<T>`).
+
+mod:pool;
+
+pub struct:IntPool = {
+    List<int32>:words;
+};
+
+pub func:int_pool_new = IntPool(int64:initial_cap) never fails {
+    pass IntPool{ words: raw list_init::<int32>(initial_cap) };
+};
+
+pub func:int_pool_reset = NIL(IntPool->:p) never fails {
+    drop list_clear(@(p.words));
+    pass NIL;
+};
+
+pub func:int_pool_push = int32(IntPool->:p, int32:val) never fails {
+    int32:idx = p.words.count =>! int32;
+    drop list_push(@(p.words), val);
+    pass idx;
+};
+
+pub func:int_pool_get = int32(IntPool->:p, int32:idx) never fails {
+    if ((idx < 0i32) || ((idx => int64) >= p.words.count)) {
+        pass 0i32;
+    }
+    pass (raw list_get(@(p.words), idx => int64));
+};
+
+pub func:int_pool_set = NIL(IntPool->:p, int32:idx, int32:val) never fails {
+    if ((idx >= 0i32) && ((idx => int64) < p.words.count)) {
+        p.words[idx => int64] = val;
+    }
+    pass NIL;
+};
+
+pub func:int_pool_len = int32(IntPool->:p) never fails {
+    pass (p.words.count =>! int32);
+};
+
+pub struct:StrBuf = {
+    List<string>:chunks;
+};
+
+pub func:strbuf_new = StrBuf(int64:initial_cap) never fails {
+    pass StrBuf{ chunks: raw list_init::<string>(initial_cap) };
+};
+
+pub func:strbuf_reset = NIL(StrBuf->:b) never fails {
+    drop list_clear(@(b.chunks));
+    pass NIL;
+};
+
+pub func:strbuf_push = NIL(StrBuf->:b, string:s) never fails {
+    if (s.len > 0i64) {
+        drop list_push(@(b.chunks), string_concat(s, ""));
+    }
+    pass NIL;
+};
+
+pub func:strbuf_line = NIL(StrBuf->:b, string:s) never fails {
+    drop list_push(@(b.chunks), string_concat(s, "\n"));
+    pass NIL;
+};
+
+// Joins all chunks via balanced pairwise concatenation to avoid O(N^2) copying on large `.asm` files.
+pub func:strbuf_finish = string(StrBuf->:b) never fails {
+    int64:n = b.chunks.count;
+    if (n == 0i64) { pass ""; }
+    List<string>:cur = raw list_init::<string>(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@cur, string_concat(b.chunks[i], ""));
+        i = i + 1i64;
+    }
+    while (cur.count > 1i64) decreases cur.count {
+        int64:m = cur.count;
+        int64:pairs = (m + 1i64) / 2i64;
+        List<string>:nxt = raw list_init::<string>(pairs);
+        int64:j = 0i64;
+        while (j < m) decreases (m - j) {
+            if ((j + 1i64) < m) {
+                drop list_push(@nxt, string_concat(cur[j], cur[j + 1i64]));
+                j = j + 2i64;
+            } else {
+                drop list_push(@nxt, string_concat(cur[j], ""));
+                j = j + 1i64;
+            }
+        }
+        cur = move(nxt);
+    }
+    pass string_concat(cur[0i64], "");
+};
+
+pub func:strbuf_put = NIL(StrBuf->:b, string:s) never fails {
+    drop strbuf_push(b, s);
+    pass NIL;
+};

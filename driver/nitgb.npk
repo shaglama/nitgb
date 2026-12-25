@@ -1,0 +1,213 @@
+// nitgb.npk — `nitgb` Turnkey Pure-Nitpick DMG Game Boy SDK & Cartridge Build Driver CLI (Track H, WP-44)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+//
+// Commands:
+//   nitgb build [<dir-or-nitgb.toml>] [-o <out.gb>] [--emit-asm <out.asm>] [--report-dir <dir>]
+//               [--assembler auto|nitsm83|rgbds] [--boot-logo-file <48b.bin>] [--nikos]
+//   nitgb check [<dir-or-nitgb.toml>] [--emit-asm <out.asm>] [--report-dir <dir>] [--nikos]
+//   nitgb verify-asm <file.asm>
+//   nitgb --version | --help
+
+mod:nitgb;
+
+use "../src/core/intern.npk".*;
+use "../src/core/span_fmt.npk".*;
+use "../src/verify/sym_audit.npk".*;
+use "../lib/nproc.npk".{EProcArgs, EProcDeadline, EProcWait, EProcSpawn};
+use "./pipeline.npk".*;
+
+func:arg_str = string(cstring:cs) never fails {
+    pass string_concat(string_from_bytes(cs.ptr, cs.len), "");
+};
+
+async func:out_line = NIL(string:msg) {
+    TextWriter<LineBufWriter<ByteWriter>>:ow = relay std_out();
+    relay await text_write_line(@ow, msg, raw duration_ms(2000i64));
+    pass NIL;
+};
+
+async func:err_line = NIL(string:msg) {
+    TextWriter<ByteWriter>:ew = relay std_err();
+    relay await text_write_line(@ew, msg, raw duration_ms(2000i64));
+    pass NIL;
+};
+
+func:resolve_manifest_arg = string(string:raw_target) never fails {
+    if (raw_target.len == 0i64) { pass "nitgb.toml"; }
+    if (raw str_ends(raw_target, ".toml")) { pass string_concat(raw_target, ""); }
+    if (raw str_ends(raw_target, "/")) { pass string_concat(raw_target, "nitgb.toml"); }
+    pass string_concat(raw_target, "/nitgb.toml");
+};
+
+func:default_rom_out_for_manifest = string(string:manifest_p) never fails {
+    fixed uint8[]:b = string_bytes(manifest_p);
+    int64:last_sl = -1i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 47u8) { last_sl = i; }
+        i = i + 1i64;
+    }
+    if (last_sl < 0i64) { pass "cart.gb"; }
+    string:dir = raw slice_safe(manifest_p, 0i64, last_sl);
+    pass string_concat(dir, "/cart.gb");
+};
+
+async func:print_usage = NIL() {
+    relay await out_line("nitgb 1.0.0 — Pure-Nitpick DMG Game Boy SDK, Hardware Verifier & nitsm83 Toolchain Driver");
+    relay await out_line("Usage:");
+    relay await out_line("  nitgb build [<dir|nitgb.toml>] [-o <rom.gb>] [--emit-asm <out.asm>] [--report-dir <dir>]");
+    relay await out_line("              [--assembler auto|nitsm83|rgbds] [--boot-logo-file <48b.bin>] [--nikos]");
+    relay await out_line("  nitgb check [<dir|nitgb.toml>] [--emit-asm <out.asm>] [--report-dir <dir>] [--nikos]");
+    relay await out_line("  nitgb verify-asm <file.asm>");
+    pass NIL;
+};
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) {
+        discard((await print_usage()) ?| NIL);
+        exit 2i32;
+    }
+
+    string:cmd = raw arg_str(argv[1i64]);
+    if (string_equals(cmd, "--help") || string_equals(cmd, "-h") || string_equals(cmd, "help")) {
+        discard((await print_usage()) ?| NIL);
+        exit 0i32;
+    }
+    if (string_equals(cmd, "--version") || string_equals(cmd, "-V")) {
+        discard((await out_line("nitgb 1.0.0 (LLVM 20.1.8 / nitsm83 / RGBDS 1.0.4)")) ?| NIL);
+        exit 0i32;
+    }
+
+    if (string_equals(cmd, "verify-asm")) {
+        if (argv.len < 3i64) {
+            discard((await err_line("error: usage: nitgb verify-asm <file.asm>")) ?| NIL);
+            exit 2i32;
+        }
+        string:ap = raw arg_str(argv[2i64]);
+        Result<cstring>:acp = to_cstring(ap);
+        if (acp.is_error) { exit 2i32; }
+        Result<string>:ard = read_file(acp.value);
+        if (ard.is_error) {
+            discard((await err_line(string_concat("error: cannot read ", ap))) ?| NIL);
+            exit 1i32;
+        }
+        List<CompilerDiag>:diags = raw audit_emitted_asm_syntax(ard.value, ap);
+        if (diags.count > 0i64) {
+            int64:k = 0i64;
+            while (k < diags.count) decreases (diags.count - k) {
+                discard((await err_line(raw format_gcc_diag(@(diags[k])))) ?| NIL);
+                k = k + 1i64;
+            }
+            exit 1i32;
+        }
+        exit 0i32;
+    }
+
+    if ((!string_equals(cmd, "build")) && (!string_equals(cmd, "check"))) {
+        discard((await err_line(string_concat("error: unknown nitgb subcommand: ", cmd))) ?| NIL);
+        exit 2i32;
+    }
+
+    bool:is_check = string_equals(cmd, "check");
+    string:target_arg = "";
+    string:out_rom    = "";
+    string:out_asm    = "";
+    string:rep_dir    = "";
+    string:asm_pref   = "auto";
+    string:logo_file  = "";
+    bool:do_nikos     = false;
+
+    int64:i = 2i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:a = raw arg_str(argv[i]);
+        if (string_equals(a, "-o") && ((i + 1i64) < argv.len)) {
+            out_rom = raw arg_str(argv[i + 1i64]);
+            i = i + 2i64;
+            continue;
+        }
+        if (string_equals(a, "--emit-asm") && ((i + 1i64) < argv.len)) {
+            out_asm = raw arg_str(argv[i + 1i64]);
+            i = i + 2i64;
+            continue;
+        }
+        if (string_equals(a, "--report-dir") && ((i + 1i64) < argv.len)) {
+            rep_dir = raw arg_str(argv[i + 1i64]);
+            i = i + 2i64;
+            continue;
+        }
+        if (string_equals(a, "--assembler") && ((i + 1i64) < argv.len)) {
+            asm_pref = raw arg_str(argv[i + 1i64]);
+            if ((!string_equals(asm_pref, "auto")) && (!string_equals(asm_pref, "nitsm83")) && (!string_equals(asm_pref, "rgbds"))) {
+                discard((await err_line(string_concat("error: invalid --assembler mode: ", asm_pref))) ?| NIL);
+                exit 2i32;
+            }
+            i = i + 2i64;
+            continue;
+        }
+        if (string_equals(a, "--boot-logo-file") && ((i + 1i64) < argv.len)) {
+            logo_file = raw arg_str(argv[i + 1i64]);
+            i = i + 2i64;
+            continue;
+        }
+        if (string_equals(a, "--nikos")) {
+            do_nikos = true;
+            i = i + 1i64;
+            continue;
+        }
+        if (raw str_starts(a, "-")) {
+            discard((await err_line(string_concat("error: unknown CLI flag: ", a))) ?| NIL);
+            exit 2i32;
+        }
+        if (target_arg.len == 0i64) {
+            target_arg = move(a);
+        }
+        i = i + 1i64;
+    }
+
+    string:manifest_p = raw resolve_manifest_arg(target_arg);
+    if (out_rom.len == 0i64) {
+        out_rom = raw default_rom_out_for_manifest(manifest_p);
+    }
+
+    BuildOptions:opts = BuildOptions{
+        manifest_path: move(manifest_p),
+        out_rom_path: move(out_rom),
+        out_asm_path: move(out_asm),
+        report_dir: move(rep_dir),
+        assembler_pref: move(asm_pref),
+        boot_logo_file: move(logo_file),
+        check_only: is_check,
+        run_nikos: do_nikos
+    };
+
+    int32:rc = (await execute_nitgb_pipeline(opts)) ?| 10i32;
+    exit rc;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (DeadlineExceeded)  { exit 88i32; },
+        (BadPath)           { exit 2i32; },
+        (EProcArgs)         { exit 2i32; },
+        (EProcSpawn)        { exit 10i32; },
+        (EProcDeadline)     { exit 10i32; },
+        (EProcWait)         { exit 10i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

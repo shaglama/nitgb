@@ -1,0 +1,318 @@
+// ll_globals.npk — LLVM 20.1.8 Global Constant (`ROM0`/`ROMX`) & Mutable (`WRAM0`) Parser (Track C, WP-13)
+// Decodes `c"\18\18..."` byte strings, flat `[N x i8/i16/i32/i64]` array literals, scalar constants, and `zeroinitializer`,
+// refusing non-zero mutable global initializers (`A5`) and `i1`/struct/nested-array constant tables (`C4`).
+
+mod:ll_globals;
+
+use "../core/intern.npk".*;
+use "./ll_lexer.npk".*;
+
+pub struct:LlGlobal = {
+    bool:valid;
+    string:llvm_name;           // e.g. "@npk.font8x8.K_NITGB_FONT8X8_1BPP"
+    bool:is_constant;           // true -> ROM0/ROMX `db`, false -> WRAM0 `ds`
+    bool:has_ptr_or_bad_ty;     // true if global embeds `ptr`, unsupported/unparsed type, or non-zero mutable init
+    bool:has_nonzero_mut_init;  // true if mutable (`global`) has a non-zero or unparsed initializer (`A5`)
+    int32:byte_size;
+    int32:rom_bank;             // 0 = ROM0, >= 1 = explicit ROMX[bank] (or -1 if malformed `romx_b0`)
+    List<uint8>:init_bytes;
+};
+
+func:hex_val = int32(uint8:c) never fails {
+    if ((c >= 48u8) && (c <= 57u8))  { pass ((c - 48u8) => int32); }
+    if ((c >= 65u8) && (c <= 70u8))  { pass (((c - 65u8) => int32) + 10i32); }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (((c - 97u8) => int32) + 10i32); }
+    pass -1i32;
+};
+
+// Decodes LLVM `c"..."` constant byte string into raw bytes (`ok_out = false` if malformed).
+pub func:decode_llvm_c_string_checked = List<uint8>(string:lit, bool->:ok_out) never fails {
+    List<uint8>:out = raw list_init::<uint8>(32i64);
+    fixed uint8[]:b = string_bytes(lit);
+    if ((b.len < 3i64) || (b[0i64] != 99u8) || (b[1i64] != 34u8) || (b[b.len - 1i64] != 34u8)) {
+        <-ok_out = false;
+        pass out;
+    }
+    <-ok_out = true;
+    int64:end_idx = b.len - 1i64;
+    int64:i = 2i64;
+    while (i < end_idx) decreases (end_idx - i) {
+        uint8:c = b[i];
+        if ((c == 92u8) && ((i + 1i64) < end_idx)) { // '\'
+            if ((i + 2i64) < end_idx) {
+                int32:h1 = raw hex_val(b[i + 1i64]);
+                int32:h2 = raw hex_val(b[i + 2i64]);
+                if ((h1 >= 0i32) && (h2 >= 0i32)) {
+                    drop list_push(@out, ((h1 * 16i32) + h2) =>! uint8);
+                    i = i + 3i64;
+                    continue;
+                }
+            }
+            uint8:nx = b[i + 1i64];
+            if (nx == 92u8) { drop list_push(@out, 92u8); }
+            else {
+                if (nx == 34u8) { drop list_push(@out, 34u8); }
+                else { drop list_push(@out, nx); }
+            }
+            i = i + 2i64;
+        } else {
+            drop list_push(@out, c);
+            i = i + 1i64;
+        }
+    }
+    pass out;
+};
+
+pub func:decode_llvm_c_string = List<uint8>(string:lit) never fails {
+    bool:ok = false;
+    pass (raw decode_llvm_c_string_checked(lit, @ok));
+};
+
+// Appends little-endian bytes for flat `i8`/`i16`/`i32`/`i64` constants; returns `false` on `i1`, odd widths, or out-of-range literals.
+func:append_scalar_le = bool(List<uint8>->:out, string:ty_raw, int64:val) never fails {
+    string:ty = raw trim_ascii(ty_raw);
+    if (string_equals(ty, "i8")) {
+        if ((val < -128i64) || (val > 255i64)) { pass false; }
+        drop list_push(out, (val & 255i64) =>! uint8);
+        pass true;
+    }
+    if (string_equals(ty, "i16")) {
+        if ((val < -32768i64) || (val > 65535i64)) { pass false; }
+        drop list_push(out, (val & 255i64) =>! uint8);
+        drop list_push(out, ((val >> 8i64) & 255i64) =>! uint8);
+        pass true;
+    }
+    if (string_equals(ty, "i32")) {
+        if ((val < -2147483648i64) || (val > 4294967295i64)) { pass false; }
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            drop list_push(out, ((val >> (k * 8i64)) & 255i64) =>! uint8);
+            k = k + 1i64;
+        }
+        pass true;
+    }
+    if (string_equals(ty, "i64")) {
+        int64:j = 0i64;
+        while (j < 8i64) decreases (8i64 - j) {
+            drop list_push(out, ((val >> (j * 8i64)) & 255i64) =>! uint8);
+            j = j + 1i64;
+        }
+        pass true;
+    }
+    pass false;
+};
+
+func:all_bytes_zero = bool(List<uint8>->:bs) never fails {
+    int64:i = 0i64;
+    while (i < bs.count) decreases (bs.count - i) {
+        if ((<-bs)[i] != 0u8) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:detect_bank_tag = int32(string:sym) never fails {
+    // Recognizes explicit `_romx_b<N>_` convention on banked functions/assets (preserving out-of-range N for rejection!)
+    int64:p = raw find_sub_from(sym, "romx_b", 0i64);
+    if (p < 0i64) { p = raw find_sub_from(sym, "ROMX_B", 0i64); }
+    if (p >= 0i64) {
+        fixed uint8[]:b = string_bytes(sym);
+        int64:q = p + 6i64;
+        int32:acc = 0i32;
+        int32:digs = 0i32;
+        while ((q < b.len) && (b[q] >= 48u8) && (b[q] <= 57u8)) decreases (b.len - q) {
+            if (acc < 100000i32) {
+                acc = (acc * 10i32) + ((b[q] - 48u8) => int32);
+            }
+            digs = digs + 1i32;
+            q = q + 1i64;
+        }
+        if (digs > 0i32) {
+            if (acc <= 0i32) { pass -1i32; }
+            pass acc;
+        }
+    }
+    pass 0i32;
+};
+
+func:invalid_global = LlGlobal() never fails {
+    pass LlGlobal{
+        valid: false,
+        llvm_name: "",
+        is_constant: false,
+        has_ptr_or_bad_ty: false,
+        has_nonzero_mut_init: false,
+        byte_size: 0i32,
+        rom_bank: 0i32,
+        init_bytes: raw list_init::<uint8>(1i64)
+    };
+};
+
+pub func:ll_try_parse_global = LlGlobal(string:line, List<NamedStructTy>->:structs) never fails {
+    if (!(raw str_starts(line, "@"))) { pass (raw invalid_global()); }
+    int64:eq = raw find_sub_from(line, " = ", 0i64);
+    if (eq <= 0i64) { pass (raw invalid_global()); }
+    string:sym = raw trim_ascii(raw slice_safe(line, 0i64, eq));
+    string:rhs = raw trim_ascii(raw slice_safe(line, eq + 3i64, line.len));
+
+    if ((raw str_starts(rhs, "external ")) || (raw find_sub_from(rhs, " external ", 0i64) >= 0i64)) {
+        pass (raw invalid_global());
+    }
+
+    bool:is_const = false;
+    int64:kw_pos = raw find_sub_from(rhs, "constant ", 0i64);
+    int64:after_kw = -1i64;
+    if (kw_pos >= 0i64) {
+        is_const = true;
+        after_kw = kw_pos + 9i64;
+    } else {
+        kw_pos = raw find_sub_from(rhs, "global ", 0i64);
+        if (kw_pos >= 0i64) {
+            is_const = false;
+            after_kw = kw_pos + 7i64;
+        }
+    }
+    if (after_kw < 0i64) { pass (raw invalid_global()); }
+
+    string:rest = raw trim_ascii(raw slice_safe(rhs, after_kw, rhs.len));
+    List<string>:top_parts = raw ll_split_top_commas(rest);
+    if (top_parts.count == 0i64) { pass (raw invalid_global()); }
+    string:ty_and_init = string_concat(top_parts[0i64], "");
+
+    // Split `<Type> <Initializer>` respecting nested brackets/braces:
+    string:ty_str = "";
+    string:init_str = "";
+    if ((raw str_starts(ty_and_init, "[")) || (raw str_starts(ty_and_init, "{")) || (raw str_starts(ty_and_init, "<"))) {
+        fixed uint8[]:tb = string_bytes(ty_and_init);
+        int32:dep = 0i32;
+        int64:end_ty = -1i64;
+        int64:ti = 0i64;
+        while (ti < tb.len) decreases (tb.len - ti) {
+            uint8:tc = tb[ti];
+            if ((tc == 91u8) || (tc == 123u8) || (tc == 60u8)) { dep = dep + 1i32; }
+            if ((tc == 93u8) || (tc == 125u8) || (tc == 62u8)) {
+                dep = dep - 1i32;
+                if (dep == 0i32) { end_ty = ti; break; }
+            }
+            ti = ti + 1i64;
+        }
+        if (end_ty > 0i64) {
+            ty_str = raw trim_ascii(raw slice_safe(ty_and_init, 0i64, end_ty + 1i64));
+            init_str = raw trim_ascii(raw slice_safe(ty_and_init, end_ty + 1i64, ty_and_init.len));
+        }
+    } else {
+        int64:sp = raw find_byte_from(ty_and_init, 32u8, 0i64);
+        if (sp > 0i64) {
+            ty_str = raw trim_ascii(raw slice_safe(ty_and_init, 0i64, sp));
+            init_str = raw trim_ascii(raw slice_safe(ty_and_init, sp + 1i64, ty_and_init.len));
+        }
+    }
+
+    int32:bsz = raw ll_type_byte_size(ty_str, structs);
+    bool:bad_ty = (bsz < 0i32) || (bsz > 65536i32) || (raw ll_type_contains_ptr(ty_str, structs));
+    if (is_const && string_equals(ty_str, "i1")) {
+        bad_ty = true;
+    }
+    bool:nonzero_mut = false;
+    List<uint8>:bytes = raw list_init::<uint8>(16i64);
+
+    if (!bad_ty) {
+        if (init_str.len == 0i64) {
+            bad_ty = true;
+        } else {
+            if (string_equals(init_str, "zeroinitializer") || string_equals(init_str, "undef") || string_equals(init_str, "poison")) {
+                if (is_const && (bsz > 0i32)) {
+                    int32:zi = 0i32;
+                    while (zi < bsz) decreases (bsz - zi) {
+                        drop list_push(@bytes, 0u8);
+                        zi = zi + 1i32;
+                    }
+                }
+            } else {
+                if (raw str_starts(init_str, "c\"")) {
+                    bool:cok = false;
+                    bytes = raw decode_llvm_c_string_checked(init_str, @cok);
+                    if ((!cok) || ((bytes.count =>! int32) != bsz)) {
+                        bad_ty = true;
+                        if (!is_const) { nonzero_mut = true; }
+                    } else {
+                        if ((!is_const) && (!(raw all_bytes_zero(@bytes)))) {
+                            bad_ty = true;
+                            nonzero_mut = true;
+                        }
+                    }
+                } else {
+                    if ((raw str_starts(init_str, "[")) && (raw str_ends(init_str, "]"))) {
+                        string:elems_txt = raw trim_ascii(raw slice_safe(init_str, 1i64, init_str.len - 1i64));
+                        List<string>:elems = raw ll_split_top_commas(elems_txt);
+                        if (elems.count == 0i64) {
+                            bad_ty = true;
+                            if (!is_const) { nonzero_mut = true; }
+                        }
+                        int64:ei = 0i64;
+                        while (ei < elems.count) decreases (elems.count - ei) {
+                            List<string>:ew = raw ll_split_words(elems[ei]);
+                            if (ew.count != 2i64) {
+                                bad_ty = true;
+                                if (!is_const) { nonzero_mut = true; }
+                            } else {
+                                bool:eok = false;
+                                int64:ev = raw parse_i64_dec_checked(ew[1i64], @eok);
+                                if ((!eok) || (!(raw append_scalar_le(@bytes, ew[0i64], ev)))) {
+                                    bad_ty = true;
+                                    if (!is_const) { nonzero_mut = true; }
+                                } else {
+                                    if ((!is_const) && (ev != 0i64)) {
+                                        bad_ty = true;
+                                        nonzero_mut = true;
+                                    }
+                                }
+                            }
+                            ei = ei + 1i64;
+                        }
+                        if ((!bad_ty) && ((bytes.count =>! int32) != bsz)) {
+                            bad_ty = true;
+                            if (!is_const) { nonzero_mut = true; }
+                        }
+                    } else {
+                        // Scalar literal initializer (`i8`/`i16`/`i32`/`i64`, or `i1 false` on mutable global)
+                        if ((!is_const) && string_equals(ty_str, "i1")) {
+                            if ((!string_equals(init_str, "false")) && (!string_equals(init_str, "0"))) {
+                                bad_ty = true;
+                                nonzero_mut = true;
+                            }
+                        } else {
+                            bool:sok = false;
+                            int64:sv = raw parse_i64_dec_checked(init_str, @sok);
+                            if ((!sok) || (!(raw append_scalar_le(@bytes, ty_str, sv)))) {
+                                bad_ty = true;
+                                if (!is_const) { nonzero_mut = true; }
+                            } else {
+                                if ((!is_const) && (sv != 0i64)) {
+                                    bad_ty = true;
+                                    nonzero_mut = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (is_const && (!bad_ty) && (bytes.count > 0i64)) {
+        bsz = bytes.count =>! int32;
+    }
+
+    int32:rbank = raw detect_bank_tag(sym);
+    pass LlGlobal{
+        valid: true,
+        llvm_name: move(sym),
+        is_constant: is_const,
+        has_ptr_or_bad_ty: bad_ty,
+        has_nonzero_mut_init: nonzero_mut,
+        byte_size: bsz,
+        rom_bank: rbank,
+        init_bytes: move(bytes)
+    };
+};

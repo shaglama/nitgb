@@ -1,0 +1,93 @@
+// sm83_ir.npk — Frozen Phase-0 SM83 Lowered IR, 5-Root Preemption Graph,
+// ISR Flag-Preservation Verifier & WCET T-Cycle Budget Analyzer Contracts.
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+
+mod:sm83_ir;
+
+// Five disjoint call-graph roots (prevents async ISR preemption from clobbering main-thread static frames!)
+pub enum:RootKind = {
+    MainRoot = 0;
+    VBlankRoot = 1;
+    StatRoot = 2;
+    TimerRoot = 3;
+    SerialJoyRoot = 4;
+};
+
+// SM83 Register & Flag Clobber Bitmasks
+pub fixed uint8:CLOB_A = 1u8;
+pub fixed uint8:CLOB_F = 2u8;   // Z, N, H, C flags (mutated by `inc [hl]`, `add`, `sub`, `cp`, `rlca`, `pop af`!)
+pub fixed uint8:CLOB_B = 4u8;
+pub fixed uint8:CLOB_C = 8u8;
+pub fixed uint8:CLOB_D = 16u8;
+pub fixed uint8:CLOB_E = 32u8;
+pub fixed uint8:CLOB_H = 64u8;
+pub fixed uint8:CLOB_L = 128u8;
+
+pub fixed uint8:PAIR_AF = 3u8;   // CLOB_A | CLOB_F
+pub fixed uint8:PAIR_BC = 12u8;  // CLOB_B | CLOB_C
+pub fixed uint8:PAIR_DE = 48u8;  // CLOB_D | CLOB_E
+pub fixed uint8:PAIR_HL = 192u8; // CLOB_H | CLOB_L
+
+pub Rules<int32>:r_tcycles = { $ >= 0i32, $ <= 100000i32 };
+
+pub struct:IsrVerification = {
+    bool:regs_safe;
+    uint8:unsaved_mask;
+    bool:wcet_safe;
+    limit<r_tcycles> int32:total_tcycles;
+};
+
+// Verifies every register AND flag mutated along any path from an ISR vector ($0040..$0060)
+// to `reti` is covered by matching dominating `push rr` and post-dominating `pop rr` pairs.
+// Directly catches CARBON CORE v1.0 Bug #1 (`TimerISR` doing `push hl / inc [hl] / pop hl / reti`
+// where `clobbered = CLOB_H | CLOB_L | CLOB_F` and `saved = PAIR_HL`, leaving `unsaved_mask = CLOB_F`!).
+pub func:verify_isr_contract = IsrVerification(
+    RootKind:root,
+    uint8:clobbered_mask,
+    uint8:saved_mask,
+    limit<r_tcycles> int32:body_tcycles,
+    bool:triggers_oam_dma
+) never fails {
+    uint8:unsaved = clobbered_mask & (~saved_mask);
+    bool:r_ok = (unsaved == 0u8);
+
+    int32:dma_cost = 0i32;
+    if (triggers_oam_dma) {
+        dma_cost = 648i32;
+    }
+    int32:raw_total = body_tcycles + dma_cost;
+    int32:clamped_total = raw_total;
+    if (clamped_total > 100000i32) {
+        clamped_total = 100000i32;
+    }
+
+    int32:budget = 100000i32;
+    pick (root) {
+        (RootKind.VBlankRoot)    { budget = 4560i32; },
+        (RootKind.StatRoot)      { budget = 80i32; },
+        (RootKind.TimerRoot)     { budget = 256i32; },
+        (RootKind.SerialJoyRoot) { budget = 256i32; },
+        (RootKind.MainRoot)      { budget = 100000i32; }
+    }
+
+    bool:w_ok = (clamped_total <= budget);
+    pass IsrVerification{
+        regs_safe: r_ok,
+        unsaved_mask: unsaved,
+        wcet_safe: w_ok,
+        total_tcycles: clamped_total
+    };
+};
+
+// Monotonic intra-section `jr` (2 bytes, [-128..+127] from PC+2) vs `jp` (3 bytes) selector
+pub func:can_use_jr = bool(int32:src_offset, int32:target_offset) never fails {
+    if ((src_offset < -32768i32) || (src_offset > 32767i32)) {
+        pass false;
+    }
+    if ((target_offset < -32768i32) || (target_offset > 32767i32)) {
+        pass false;
+    }
+    int32:disp = target_offset - (src_offset + 2i32);
+    pass ((disp >= -128i32) && (disp <= 127i32));
+};

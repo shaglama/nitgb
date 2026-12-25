@@ -1,0 +1,230 @@
+// sectors.npk — `comptime` 2bpp Sprite/World Tiles, 20-Col HUD & 4-Sector Level Loader (Rung 6, WP-46)
+// CARBON CORE: NITPICK EDITION — Made with Gemini 4 Carbon
+
+mod:sectors;
+
+use "../../sdk/lib.npk".*;
+
+pub fixed uint8:TILE_HERO_L   = 64u8;
+pub fixed uint8:TILE_HERO_R   = 65u8;
+pub fixed uint8:TILE_DRONE_L  = 66u8;
+pub fixed uint8:TILE_DRONE_R  = 67u8;
+pub fixed uint8:TILE_PLASMA   = 68u8;
+pub fixed uint8:TILE_EXPL_A   = 69u8;
+pub fixed uint8:TILE_EXPL_B   = 70u8;
+pub fixed uint8:TILE_CATWALK  = 71u8;
+pub fixed uint8:TILE_GIRDER   = 72u8;
+
+// Pure-Nitpick `comptime`-encoded 2bpp game sprite & terrain tiles (`9 * 16 = 144` values, zero external scripts!)
+fixed int64[144]:K_CARBON_TILES_2BPP = [
+    // 64: TILE_HERO_L (visor left-half helmet + armor)
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,2i64,1i64,1i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,2i64,1i64,1i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,1i64,1i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,1i64,1i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,3i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,3i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,2i64,3i64,0i64,3i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,2i64,3i64,0i64,3i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,0i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,0i64,3i64,3i64)))),
+
+    // 65: TILE_HERO_R (blaster arm right-half — distinct from L to verify Bug #5 OAMF_XFLIP column swap!)
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(1i64,1i64,1i64,3i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(1i64,1i64,1i64,3i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(1i64,1i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(1i64,1i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,3i64,3i64,3i64,3i64,3i64,1i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,3i64,3i64,3i64,3i64,3i64,1i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,3i64,2i64,2i64,2i64,3i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,3i64,2i64,2i64,2i64,3i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,3i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,3i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,0i64,0i64,0i64,0i64,0i64)))),
+
+    // 66: TILE_DRONE_L
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,1i64,1i64,2i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,1i64,1i64,2i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,3i64,1i64,3i64,3i64,1i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,3i64,1i64,3i64,3i64,1i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,2i64,2i64,2i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,2i64,2i64,2i64,2i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,0i64,0i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,0i64,0i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,0i64,0i64,3i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,0i64,0i64,3i64,0i64,0i64,0i64)))),
+
+    // 67: TILE_DRONE_R
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,2i64,1i64,1i64,2i64,2i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,2i64,1i64,1i64,2i64,2i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,1i64,3i64,3i64,1i64,3i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,1i64,3i64,3i64,1i64,3i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,2i64,2i64,2i64,2i64,2i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,2i64,2i64,2i64,2i64,2i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,0i64,0i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,0i64,0i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,0i64,3i64,0i64,0i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,0i64,3i64,0i64,0i64,3i64,0i64)))),
+
+    // 68: TILE_PLASMA
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,1i64,1i64,1i64,1i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,1i64,1i64,1i64,1i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,1i64,1i64,3i64,3i64,1i64,1i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,1i64,1i64,3i64,3i64,1i64,1i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,1i64,1i64,3i64,3i64,1i64,1i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,1i64,1i64,3i64,3i64,1i64,1i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,1i64,1i64,1i64,1i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,1i64,1i64,1i64,1i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,3i64,3i64,3i64,3i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,0i64,0i64,0i64,0i64,0i64,0i64)))),
+
+    // 69: TILE_EXPL_A (inner burst)
+    comptime(row_lo_i64(comptime(pack_px8(3i64,0i64,0i64,2i64,2i64,0i64,0i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,0i64,0i64,2i64,2i64,0i64,0i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,2i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,2i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,2i64,1i64,1i64,1i64,1i64,2i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,2i64,1i64,1i64,1i64,1i64,2i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,1i64,1i64,3i64,3i64,1i64,1i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,1i64,1i64,3i64,3i64,1i64,1i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,1i64,1i64,3i64,3i64,1i64,1i64,2i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,1i64,1i64,3i64,3i64,1i64,1i64,2i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,2i64,1i64,1i64,1i64,1i64,2i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,2i64,1i64,1i64,1i64,1i64,2i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,2i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,2i64,1i64,1i64,2i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,0i64,0i64,2i64,2i64,0i64,0i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,0i64,0i64,2i64,2i64,0i64,0i64,3i64)))),
+
+    // 70: TILE_EXPL_B (outer shockwave ring)
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,3i64,0i64,0i64,3i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,3i64,0i64,0i64,3i64,3i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,0i64,0i64,0i64,0i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,0i64,0i64,0i64,0i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,0i64,0i64,1i64,1i64,0i64,0i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,0i64,0i64,1i64,1i64,0i64,0i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,1i64,0i64,0i64,1i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,1i64,0i64,0i64,1i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,0i64,1i64,0i64,0i64,1i64,0i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,0i64,1i64,0i64,0i64,1i64,0i64,0i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,0i64,0i64,1i64,1i64,0i64,0i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,0i64,0i64,1i64,1i64,0i64,0i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,0i64,0i64,0i64,0i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,0i64,0i64,0i64,0i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(0i64,3i64,3i64,0i64,0i64,3i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(0i64,3i64,3i64,0i64,0i64,3i64,3i64,0i64)))),
+
+    // 71: TILE_CATWALK (thin grating one-way platform)
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(2i64,1i64,2i64,1i64,2i64,1i64,2i64,1i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(2i64,1i64,2i64,1i64,2i64,1i64,2i64,1i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,0i64,3i64,0i64,3i64,0i64,3i64,0i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,0i64,3i64,0i64,3i64,0i64,3i64,0i64)))),
+    0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+
+    // 72: TILE_GIRDER (heavy steel deck)
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,1i64,2i64,2i64,1i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,1i64,2i64,2i64,1i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,2i64,3i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,2i64,3i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,2i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,2i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,2i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,2i64,2i64,2i64,2i64,3i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,2i64,3i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,2i64,3i64,3i64,2i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,2i64,1i64,2i64,2i64,1i64,2i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,2i64,1i64,2i64,2i64,1i64,2i64,3i64)))),
+    comptime(row_lo_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64)))),
+    comptime(row_hi_i64(comptime(pack_px8(3i64,3i64,3i64,3i64,3i64,3i64,3i64,3i64))))
+];
+
+// 20-column top HUD template: "HP:5 SCR:000000 S:1" (19 chars at col 0 <= 20 cols!)
+fixed uint8[19]:K_HUD_ROW0 = [
+    72u8,80u8,58u8,53u8,32u8,83u8,67u8,82u8,58u8,48u8,48u8,48u8,48u8,48u8,48u8,32u8,83u8,58u8,49u8
+];
+
+// Attribution row 1: "GEMINI 4 CARBON" (15 chars at col 2 -> col 2..16 <= 20 cols!)
+fixed uint8[15]:K_HUD_ROW1 = [
+    71u8,69u8,77u8,73u8,78u8,73u8,32u8,52u8,32u8,67u8,65u8,82u8,66u8,79u8,78u8
+];
+
+pub func:romx_b1_upload_carbon_vram_lcdoff = NIL(LcdOffToken->:lcd) never fails {
+    // Compile-time 20-column DMG screen width guarantees (CARBON CORE Bug #8 fix!)
+    assert_static(comptime(ui_fits_20(0i32, 19i32)) == true);
+    assert_static(comptime(ui_fits_20(2i32, 15i32)) == true);
+
+    drop font_upload_64_lcdoff(lcd, VRAM_TILES_8000);
+
+    // Upload 9 custom 2bpp game tiles to `$8400..$848F` (tiles 64..72)
+    int64:i = 0i64;
+    while (i < 144i64) decreases (144i64 - i) {
+        drop ppu_vram_put_lcdoff(lcd, 33792u16 +% (i =>! uint16), (K_CARBON_TILES_2BPP[i] =>! uint8));
+        i = i + 1i64;
+    }
+
+    // Write 2-row stationary top HUD (LY 0..15)
+    int32:c = 0i32;
+    while (c < 19i32) decreases (19i32 - c) {
+        drop ppu_bg_put_lcdoff(lcd, 0i32, c, raw ascii_to_font_tile(K_HUD_ROW0[c => int64], 0u8));
+        c = c + 1i32;
+    }
+    c = 0i32;
+    while (c < 15i32) decreases (15i32 - c) {
+        drop ppu_bg_put_lcdoff(lcd, 1i32, 2i32 + c, raw ascii_to_font_tile(K_HUD_ROW1[c => int64], 0u8));
+        c = c + 1i32;
+    }
+
+    // Build industrial catwalk (row 9 -> Y=64) and main reactor floor (row 14..15 -> Y=104)
+    int32:col = 0i32;
+    while (col < 32i32) decreases (32i32 - col) {
+        if ((col >= 2i32) && (col <= 28i32) && ((col & 7i32) != 0i32)) {
+            drop ppu_bg_put_lcdoff(lcd, 9i32, col, TILE_CATWALK);
+        }
+        drop ppu_bg_put_lcdoff(lcd, 14i32, col, TILE_GIRDER);
+        drop ppu_bg_put_lcdoff(lcd, 15i32, col, TILE_GIRDER);
+        col = col + 1i32;
+    }
+    pass NIL;
+};
+
+// Placed in `ROMX, BANK[1]` (`romx_b1_*`): returns sector-specific drone patrol anchor around `X = 248..256`!
+pub func:romx_b1_sector_drone_anchor = int16(uint8:sector_id) never fails {
+    uint8:s = sector_id & 3u8;
+    if (s == 0u8) { pass 250i16; } // Directly spans the 8-bit 248..256 page boundary!
+    if (s == 1u8) { pass 254i16; }
+    if (s == 2u8) { pass 260i16; }
+    pass 320i16;
+};

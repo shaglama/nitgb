@@ -1,0 +1,189 @@
+// dmg_hw.npk — Frozen Phase-0 DMG-01 Hardware Capability Tokens, Rules<T>,
+// Host Shadow Simulator, and Pure-Nitpick `comptime` 2bpp Tile Encoder.
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+
+mod:dmg_hw;
+
+// DMG-01 Timing & Memory Constants
+pub fixed int32:DMG_VBLANK_TCYCLES      = 4560i32; // 10 scanlines (LY 144..153) * 456 T-cycles
+pub fixed int32:DMG_OAM_DMA_TCYCLES     = 648i32;  // 160 M-cycles + HRAM call/ret overhead
+pub fixed int32:DMG_HBLANK_SAFE_TCYCLES = 80i32;   // Post-Mode-0 STAT split budget
+pub fixed uint8:DMG_DEFAULT_BGP         = 228u8;   // $E4 (%11100100)
+pub fixed uint8:DMG_DEFAULT_OBP0        = 224u8;   // $E0 (%11100000)
+pub fixed uint8:DMG_DEFAULT_OBP1        = 192u8;   // $C0 (%11000000)
+
+// Domain Refinement Rules (vacant value 0 satisfies every rule per D-308 / TYPE-077)
+pub Rules<int32>:r_vis_col     = { $ >= 0i32, $ < 20i32 };
+pub Rules<int32>:r_vis_row     = { $ >= 0i32, $ < 18i32 };
+pub Rules<int32>:r_bg_col      = { $ >= 0i32, $ < 32i32 };
+pub Rules<int32>:r_bg_row      = { $ >= 0i32, $ < 32i32 };
+pub Rules<int32>:r_oam_idx     = { $ >= 0i32, $ < 40i32 };
+pub Rules<int32>:r_screen_span = { $ >= 0i32, $ <= 20i32 };
+pub Rules<int32>:r_vbl_rem     = { $ >= 0i32, $ <= 4560i32 };
+pub Rules<uint8>:r_dmg_shade   = { $ <= 3u8 };
+pub Rules<uint8>:r_hp5         = { $ <= 5u8 };
+
+// Scoped Hardware Capability Tokens (`hidden` fields prevent external forgery outside dmg_hw)
+pub struct:LcdOffToken = {
+    hidden bool:active;
+};
+
+pub struct:VBlankToken = {
+    hidden int32:tcycles_left;
+    hidden bool:dma_flushed;
+};
+
+pub struct:Ch3WaveLock = {
+    hidden bool:dac_disabled;
+};
+
+// Host Deterministic DMG Shadow State (native x86_64 state model for unit testing `game.npk`)
+pub struct:DmgSimState = {
+    uint8:lcdc;
+    uint8:bgp;
+    uint8:obp0;
+    uint8:obp1;
+    uint8:nr30;
+    uint8:nr12;
+    uint8:nr22;
+    uint8:nr32;
+    uint8:nr42;
+    uint8[16]:wave_ram;
+    uint8[160]:oam_ram;
+    uint8:bg_writes;
+    bool:budget_ok;
+};
+
+pub func:sim_new = DmgSimState() never fails {
+    pass DmgSimState{
+        lcdc: 145u8,
+        bgp: DMG_DEFAULT_BGP,
+        obp0: DMG_DEFAULT_OBP0,
+        obp1: DMG_DEFAULT_OBP1,
+        nr30: 128u8,
+        nr12: 0u8,
+        nr22: 0u8,
+        nr32: 0u8,
+        nr42: 0u8,
+        wave_ram: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        oam_ram: [
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8,
+            0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8
+        ],
+        bg_writes: 0u8,
+        budget_ok: true
+    };
+};
+
+pub comptime func:ui_fits_20 = bool(int32:col, int32:text_len) never fails {
+    if (col < 0i32) { pass false; }
+    if (text_len < 0i32) { pass false; }
+    if (col > 20i32) { pass false; }
+    if (text_len > (20i32 - col)) { pass false; }
+    pass true;
+};
+
+pub comptime func:row_lo_i64 = int64(int64:row_q) never fails {
+    int64:out = 0i64;
+    int64:px = 0i64;
+    while (px < 8i64) decreases (8i64 - px) {
+        int64:shift = (7i64 - px) * 2i64;
+        int64:shade = (row_q >> shift) & 3i64;
+        if ((shade & 1i64) != 0i64) {
+            out = out | (1i64 << (7i64 - px));
+        }
+        px = px + 1i64;
+    }
+    pass out;
+};
+
+pub comptime func:row_hi_i64 = int64(int64:row_q) never fails {
+    int64:out = 0i64;
+    int64:px = 0i64;
+    while (px < 8i64) decreases (8i64 - px) {
+        int64:shift = (7i64 - px) * 2i64;
+        int64:shade = (row_q >> shift) & 3i64;
+        if ((shade & 2i64) != 0i64) {
+            out = out | (1i64 << (7i64 - px));
+        }
+        px = px + 1i64;
+    }
+    pass out;
+};
+
+pub func:begin_vblank_scope = VBlankToken() never fails {
+    pass VBlankToken{ tcycles_left: DMG_VBLANK_TCYCLES, dma_flushed: false };
+};
+
+pub func:vblank_tcycles_remaining = int32(VBlankToken->:vbl) never fails {
+    pass vbl.tcycles_left;
+};
+
+pub func:oam_dma_flush = bool(VBlankToken->:vbl, DmgSimState->:sim) never fails {
+    if (vbl.dma_flushed) {
+        pass true;
+    }
+    if (vbl.tcycles_left < DMG_OAM_DMA_TCYCLES) {
+        (<-sim).budget_ok = false;
+        pass false;
+    }
+    (<-vbl).tcycles_left = vbl.tcycles_left - DMG_OAM_DMA_TCYCLES;
+    (<-vbl).dma_flushed = true;
+    pass true;
+};
+
+pub func:ppu_write_hud_span = bool(
+    VBlankToken->:vbl,
+    DmgSimState->:sim,
+    limit<r_vis_row> int32:_~row,
+    limit<r_vis_col> int32:col,
+    limit<r_screen_span> int32:span
+) never fails {
+    if ((col + span) > 20i32) {
+        pass false;
+    }
+    int32:cost = 16i32 + (span * 16i32);
+    if (vbl.tcycles_left < cost) {
+        (<-sim).budget_ok = false;
+        pass false;
+    }
+    (<-vbl).tcycles_left = vbl.tcycles_left - cost;
+    (<-sim).bg_writes = sim.bg_writes +% 1u8;
+    pass true;
+};
+
+pub func:apu_load_wave_safe = NIL(DmgSimState->:sim, fixed uint8[16]:samples) never fails {
+    (<-sim).nr30 = 0u8;
+    Ch3WaveLock:lock = Ch3WaveLock{ dac_disabled: true };
+    if (lock.dac_disabled) {
+        for (int64:i in 0i64...16i64) {
+            (<-sim).wave_ram[i] = samples[i];
+        }
+    }
+    (<-sim).nr30 = 128u8;
+    pass NIL;
+};
+
+pub func:audio_silence_all = NIL(DmgSimState->:sim) never fails {
+    (<-sim).nr30 = 0u8;
+    (<-sim).nr32 = 0u8;
+    (<-sim).nr12 = 0u8;
+    (<-sim).nr22 = 0u8;
+    (<-sim).nr42 = 0u8;
+    pass NIL;
+};
+
+pub func:ppu_restore_sprite_palettes = NIL(DmgSimState->:sim) never fails {
+    (<-sim).obp0 = DMG_DEFAULT_OBP0;
+    (<-sim).obp1 = DMG_DEFAULT_OBP1;
+    pass NIL;
+};

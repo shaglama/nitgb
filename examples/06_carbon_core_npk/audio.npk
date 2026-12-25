@@ -1,0 +1,71 @@
+// audio.npk — 4-Channel Cyber-Industrial APU Synth, SFX & `rNR30 = 0` Zero-Hang Silence (Rung 6, WP-46)
+// CARBON CORE: NITPICK EDITION — Made with Gemini 4 Carbon
+
+mod:audio;
+
+use "../../sdk/lib.npk".*;
+
+fixed uint8[16]:K_CARBON_BASS_WAVE = [
+    15u8, 60u8, 120u8, 195u8, 255u8, 240u8, 180u8, 135u8,
+    90u8, 45u8, 15u8,  0u8,   30u8,  75u8,  105u8, 45u8
+];
+
+fixed uint16[8]:K_BASS_RIFF = [
+    654u16, 654u16, 854u16, 986u16,
+    654u16, 854u16, 1046u16, 986u16
+];
+
+fixed uint16[8]:K_LEAD_RIFF = [
+    1379u16, 1546u16, 1602u16, 1714u16,
+    1602u16, 1546u16, 1379u16, 1297u16
+];
+
+pub func:carbon_audio_init = NIL() never fails {
+    drop apu_init();
+    Ch3WaveLock:wlock = raw apu_lock_wave_ram();
+    int32:i = 0i32;
+    while (i < 16i32) decreases (16i32 - i) {
+        drop apu_put_wave_byte(@wlock, i, K_CARBON_BASS_WAVE[i => int64]);
+        i = i + 1i32;
+    }
+    drop apu_unlock_wave_ram(move(wlock));
+    pass NIL;
+};
+
+// Explicitly silences all 4 APU channels including `rNR30 = $00` (CARBON CORE Bug #4 fix!)
+pub func:carbon_audio_silence = NIL() never fails {
+    drop audio_silence_all();
+    pass NIL;
+};
+
+// Placed in `ROMX, BANK[2]` (`romx_b2_*`) so audio sequencing streams from banked ROM via `f_nitgb_bcall`!
+pub func:romx_b2_audio_step_bgm = uint8(uint8:bgm_div, uint8:bgm_step) never fails {
+    uint8:ndiv = bgm_div +% 1u8;
+    if (ndiv < 10u8) {
+        pass ((bgm_step << 4u8) | ndiv);
+    }
+    uint8:st = bgm_step & 7u8;
+    drop apu_trigger_ch2(128u8, 130u8, K_LEAD_RIFF[st => int64]);
+    drop apu_trigger_ch3(1u8, K_BASS_RIFF[st => int64]);
+    if ((st & 1u8) == 1u8) {
+        drop apu_trigger_ch4(113u8, 34u8);
+    }
+    uint8:nst = (st + 1u8) & 7u8;
+    pass (nst << 4u8);
+};
+
+pub func:sfx_plasma_fire = NIL() never fails {
+    drop apu_trigger_ch1(23u8, 128u8, 242u8, 1680u16);
+    pass NIL;
+};
+
+pub func:sfx_explosion = NIL() never fails {
+    drop apu_trigger_ch4(244u8, 71u8);
+    pass NIL;
+};
+
+pub func:sfx_player_hit = NIL() never fails {
+    drop apu_trigger_ch1(123u8, 64u8, 243u8, 720u16);
+    drop apu_trigger_ch4(227u8, 85u8);
+    pass NIL;
+};

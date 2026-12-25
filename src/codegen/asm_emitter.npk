@@ -1,0 +1,636 @@
+// asm_emitter.npk — 9-Rule Dual-Assembler `.asm` Emitter, Function Lowerer & `SourceMapV1` Builder (Track E, WP-33)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:asm_emitter;
+
+use "../core/pool.npk".*;
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../core/manifest.npk".*;
+use "../core/span_fmt.npk".*;
+use "../core/json_report.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../contracts/abi_nitgb.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/callgraph.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "../abi/abi_lower.npk".*;
+use "../abi/bank_plan.npk".*;
+use "./sm83_mir.npk".*;
+use "./isel_alu_mem.npk".*;
+use "./isel_cmp_branch.npk".*;
+use "./isel_intrinsic_rt.npk".*;
+use "./phi_elim.npk".*;
+use "./reg_coalesce.npk".*;
+use "./branch_relax.npk".*;
+use "./crt0_trampoline.npk".*;
+
+pub struct:EmittedProgram = {
+    string:asm_text;
+    List<Sm83Fn>:sm83_fns;
+    List<Sm83Fn>:isr_wrappers;
+    List<SourceMapRow>:source_map;
+    List<CompilerDiag>:diags;
+};
+
+func:count_newlines_in_str = int32(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int32:n = 0i32;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 10u8) { n = n + 1i32; }
+        i = i + 1i64;
+    }
+    pass n;
+};
+
+func:fn_direct_clobber = uint8(Sm83Fn:sf) never fails {
+    uint8:m = 0u8;
+    int64:i = 0i64;
+    while (i < sf.items.count) decreases (sf.items.count - i) {
+        if (sf.items[i].kind == Sm83ItemKind.Insn) {
+            m = m | sf.items[i].clob_mask;
+            if (sf.items[i].triggers_oam_dma) {
+                m = m | CLOB_A | CLOB_F;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass m;
+};
+
+// Fixed-point propagation of register/flag clobber bitmasks up the acyclic call graph
+// so every `call f_callee` site carries the exact transitive `clob_mask` of `f_callee`.
+func:propagate_call_clobbers = List<Sm83Fn>(List<Sm83Fn>:fns) never fails {
+    List<uint8>:fclob = raw list_init::<uint8>(fns.count + 1i64);
+    int64:i = 0i64;
+    while (i < fns.count) decreases (fns.count - i) {
+        drop list_push(@fclob, raw fn_direct_clobber(fns[i]));
+        i = i + 1i64;
+    }
+
+    int64:max_iter = fns.count + 2i64;
+    bool:changed = true;
+    int64:it = 0i64;
+    while (changed && (it < max_iter)) decreases (max_iter - it) {
+        it = it + 1i64;
+        changed = false;
+        int64:fi = 0i64;
+        while (fi < fns.count) decreases (fns.count - fi) {
+            uint8:acc = fclob[fi];
+            int64:ki = 0i64;
+            while (ki < fns[fi].items.count) decreases (fns[fi].items.count - ki) {
+                if (fns[fi].items[ki].is_call) {
+                    string:csym = string_concat(fns[fi].items[ki].callee_sym, "");
+                    int64:cj = 0i64;
+                    while (cj < fns.count) decreases (fns.count - cj) {
+                        if (string_equals(fns[cj].asm_fn_sym, csym)) {
+                            acc = acc | fclob[cj];
+                            break;
+                        }
+                        cj = cj + 1i64;
+                    }
+                }
+                ki = ki + 1i64;
+            }
+            if (acc != fclob[fi]) {
+                fclob[fi] = acc;
+                changed = true;
+            }
+            fi = fi + 1i64;
+        }
+    }
+
+    // Rebuild `fns` with updated `clob_mask` on every `call` instruction
+    List<Sm83Fn>:out = raw list_init::<Sm83Fn>(fns.count + 1i64);
+    int64:fi2 = 0i64;
+    while (fi2 < fns.count) decreases (fns.count - fi2) {
+        List<Sm83Item>:nitems = raw list_init::<Sm83Item>(fns[fi2].items.count + 1i64);
+        int64:ki2 = 0i64;
+        while (ki2 < fns[fi2].items.count) decreases (fns[fi2].items.count - ki2) {
+            uint8:cmask = fns[fi2].items[ki2].clob_mask;
+            if (fns[fi2].items[ki2].is_call) {
+                string:csym2 = string_concat(fns[fi2].items[ki2].callee_sym, "");
+                int64:cj2 = 0i64;
+                while (cj2 < fns.count) decreases (fns.count - cj2) {
+                    if (string_equals(fns[cj2].asm_fn_sym, csym2)) {
+                        cmask = cmask | fclob[cj2];
+                        break;
+                    }
+                    cj2 = cj2 + 1i64;
+                }
+            }
+            drop list_push(@nitems, Sm83Item{
+                kind: fns[fi2].items[ki2].kind,
+                text: string_concat(fns[fi2].items[ki2].text, ""),
+                global_export: fns[fi2].items[ki2].global_export,
+                byte_len: fns[fi2].items[ki2].byte_len,
+                tcycles: fns[fi2].items[ki2].tcycles,
+                clob_mask: cmask,
+                push_pair_mask: fns[fi2].items[ki2].push_pair_mask,
+                pop_pair_mask: fns[fi2].items[ki2].pop_pair_mask,
+                is_branch: fns[fi2].items[ki2].is_branch,
+                is_rel_jr: fns[fi2].items[ki2].is_rel_jr,
+                cond: fns[fi2].items[ki2].cond,
+                target_label: string_concat(fns[fi2].items[ki2].target_label, ""),
+                is_call: fns[fi2].items[ki2].is_call,
+                callee_sym: string_concat(fns[fi2].items[ki2].callee_sym, ""),
+                is_ret: fns[fi2].items[ki2].is_ret,
+                is_reti: fns[fi2].items[ki2].is_reti,
+                triggers_oam_dma: fns[fi2].items[ki2].triggers_oam_dma,
+                dbg_line: fns[fi2].items[ki2].dbg_line,
+                dbg_col: fns[fi2].items[ki2].dbg_col
+            });
+            ki2 = ki2 + 1i64;
+        }
+        drop list_push(@out, Sm83Fn{
+            llvm_name: string_concat(fns[fi2].llvm_name, ""),
+            asm_fn_sym: string_concat(fns[fi2].asm_fn_sym, ""),
+            section_name: string_concat(fns[fi2].section_name, ""),
+            section_kind: string_concat(fns[fi2].section_kind, ""),
+            bank: fns[fi2].bank,
+            root: fns[fi2].root,
+            is_isr_wrapper: fns[fi2].is_isr_wrapper,
+            vector_hex: string_concat(fns[fi2].vector_hex, ""),
+            npk_file: string_concat(fns[fi2].npk_file, ""),
+            items: move(nitems)
+        });
+        fi2 = fi2 + 1i64;
+    }
+    pass out;
+};
+
+// Returns the first unbound SSA `%reg` name referenced or defined by `ins`, or `""` when every register has a static frame slot (`C2`).
+func:find_unbound_ssa_in_instr = string(FnFrame:ff, LlInstr:ins) never fails {
+    if (ins.op == LlOp.Nop) { pass ""; }
+    if (ins.dst.len > 0i64) {
+        SlotBinding:dsb = raw lookup_slot_binding(ff, ins.dst);
+        if (dsb.asm_sym.len == 0i64) { pass string_concat(ins.dst, ""); }
+    }
+    if (ins.a.kind == OpKind.Reg) {
+        SlotBinding:asb = raw lookup_slot_binding(ff, ins.a.sym);
+        if (asb.asm_sym.len == 0i64) { pass string_concat(ins.a.sym, ""); }
+    }
+    if (ins.b.kind == OpKind.Reg) {
+        SlotBinding:bsb = raw lookup_slot_binding(ff, ins.b.sym);
+        if (bsb.asm_sym.len == 0i64) { pass string_concat(ins.b.sym, ""); }
+    }
+    if (ins.c.kind == OpKind.Reg) {
+        SlotBinding:csb = raw lookup_slot_binding(ff, ins.c.sym);
+        if (csb.asm_sym.len == 0i64) { pass string_concat(ins.c.sym, ""); }
+    }
+    int64:ai = 0i64;
+    while (ai < ins.call_args.count) decreases (ins.call_args.count - ai) {
+        if (ins.call_args[ai].kind == OpKind.Reg) {
+            SlotBinding:casb = raw lookup_slot_binding(ff, ins.call_args[ai].sym);
+            if (casb.asm_sym.len == 0i64) { pass string_concat(ins.call_args[ai].sym, ""); }
+        }
+        ai = ai + 1i64;
+    }
+    int64:pi = 0i64;
+    while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
+        if (ins.phi_in[pi].val.kind == OpKind.Reg) {
+            SlotBinding:psb = raw lookup_slot_binding(ff, ins.phi_in[pi].val.sym);
+            if (psb.asm_sym.len == 0i64) { pass string_concat(ins.phi_in[pi].val.sym, ""); }
+        }
+        pi = pi + 1i64;
+    }
+    pass "";
+};
+
+func:lower_single_fn = Sm83Fn(
+    LlFn:f,
+    FnFrame:ff,
+    FnAbiSig:sig,
+    FnBankEntry:be,
+    CartManifest:cm,
+    List<LlGlobal>:globals,
+    List<FnAbiSig>:abi_sigs,
+    BankPlan:bp,
+    string:npk_file,
+    List<CompilerDiag>->:diags
+) never fails {
+    List<Sm83Item>:items = raw list_init::<Sm83Item>(64i64);
+    int32:lbl_seq = 0i32;
+
+    drop mir_emit_label(@items, ff.asm_fn_sym, true, 1i32, 1i32);
+
+    // 1. `NitGbABI v1` fast-register prologue (`RegA` -> slot FIRST before `A` is used to spill `BC`/`DE`)
+    int64:pi = 0i64;
+    while (pi < sig.params.count) decreases (sig.params.count - pi) {
+        if (sig.params[pi].loc == AbiLoc.RegA) {
+            drop mir_store_a_to_slot(@items, ff, sig.params[pi].param_ssa, 1i32, 1i32);
+        }
+        pi = pi + 1i64;
+    }
+    pi = 0i64;
+    while (pi < sig.params.count) decreases (sig.params.count - pi) {
+        if (sig.params[pi].loc == AbiLoc.RegBC) {
+            SlotBinding:sbc = raw lookup_slot_binding(ff, sig.params[pi].param_ssa);
+            if (sbc.in_hram) {
+                drop mir_emit_insn(@items, "ld a, c", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ldh [", string_concat(sbc.asm_sym, "], a")), 2i32, 12i32, 0u8, 1i32, 1i32);
+                drop mir_emit_insn(@items, "ld a, b", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ldh [", string_concat(sbc.asm_sym, " + 1], a")), 2i32, 12i32, 0u8, 1i32, 1i32);
+            } else {
+                drop mir_emit_insn(@items, "ld a, c", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ld [", string_concat(sbc.asm_sym, "], a")), 3i32, 16i32, 0u8, 1i32, 1i32);
+                drop mir_emit_insn(@items, "ld a, b", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ld [", string_concat(sbc.asm_sym, " + 1], a")), 3i32, 16i32, 0u8, 1i32, 1i32);
+            }
+        }
+        if (sig.params[pi].loc == AbiLoc.RegDE) {
+            SlotBinding:sde = raw lookup_slot_binding(ff, sig.params[pi].param_ssa);
+            if (sde.in_hram) {
+                drop mir_emit_insn(@items, "ld a, e", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ldh [", string_concat(sde.asm_sym, "], a")), 2i32, 12i32, 0u8, 1i32, 1i32);
+                drop mir_emit_insn(@items, "ld a, d", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ldh [", string_concat(sde.asm_sym, " + 1], a")), 2i32, 12i32, 0u8, 1i32, 1i32);
+            } else {
+                drop mir_emit_insn(@items, "ld a, e", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ld [", string_concat(sde.asm_sym, "], a")), 3i32, 16i32, 0u8, 1i32, 1i32);
+                drop mir_emit_insn(@items, "ld a, d", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+                drop mir_emit_insn(@items, string_concat("ld [", string_concat(sde.asm_sym, " + 1], a")), 3i32, 16i32, 0u8, 1i32, 1i32);
+            }
+        }
+        if (sig.params[pi].loc == AbiLoc.RegE) {
+            drop mir_emit_insn(@items, "ld a, e", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+            drop mir_store_a_to_slot(@items, ff, sig.params[pi].param_ssa, 1i32, 1i32);
+        }
+        if (sig.params[pi].loc == AbiLoc.RegD) {
+            drop mir_emit_insn(@items, "ld a, d", 1i32, 4i32, CLOB_A, 1i32, 1i32);
+            drop mir_store_a_to_slot(@items, ff, sig.params[pi].param_ssa, 1i32, 1i32);
+        }
+        pi = pi + 1i64;
+    }
+
+    // Exported post-prologue label `f_<fn>_bentry::` for cross-bank `f_nitgb_bcall` callers
+    if (be.bank > 0i32) {
+        drop mir_emit_label(@items, string_concat(ff.asm_fn_sym, "_bentry"), true, 1i32, 1i32);
+    }
+
+    // 2. Lower every basic block & SSA instruction (any unbound SSA reg, unlowered op, or unresolved call is a hard error)
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        string:bb_nm = string_concat(f.blocks[bi].label, "");
+        drop mir_emit_label(@items, raw mangle_bb_label(bb_nm), false, 1i32, 1i32);
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            string:unbound_reg = raw find_unbound_ssa_in_instr(ff, f.blocks[bi].instrs[ii]);
+            if (unbound_reg.len > 0i64) {
+                drop list_push(diags, CompilerDiag{
+                    code: 2002i32,
+                    is_error: true,
+                    file_path: string_concat(npk_file, ""),
+                    line: f.blocks[bi].instrs[ii].dbg_line,
+                    col: f.blocks[bi].instrs[ii].dbg_col,
+                    asm_line: 0i32,
+                    message: string_concat("NITGB-LOWER-002: Unbound or undeclared SSA register has no allocated static frame slot: ", unbound_reg)
+                });
+            } else {
+                bool:handled = raw isel_alu_or_mem(@items, ff, globals, f.blocks[bi].instrs[ii], @lbl_seq);
+                if (!handled) {
+                    handled = raw isel_icmp_or_select(@items, ff, globals, f.blocks[bi].instrs[ii], @lbl_seq);
+                }
+                if (!handled) {
+                    handled = raw isel_shift_mul_div(@items, ff, globals, f.blocks[bi].instrs[ii], @lbl_seq);
+                }
+                if (!handled) {
+                    handled = raw isel_call_or_intrinsic(@items, ff, be.bank, cm, globals, abi_sigs, bp, f.blocks[bi].instrs[ii], @lbl_seq);
+                }
+                if (!handled) {
+                    handled = raw isel_branch_or_switch(@items, f, ff, globals, bb_nm, f.blocks[bi].instrs[ii], @lbl_seq);
+                }
+                if (!handled) {
+                    string:msg = string_concat("NITGB-LOWER-002: Unlowered LLVM instruction in reachable DMG function: ", f.blocks[bi].instrs[ii].raw_line);
+                    if (f.blocks[bi].instrs[ii].op == LlOp.Call) {
+                        msg = string_concat("NITGB-LOWER-002: Unresolved or unsupported external call on freestanding SM83 target: ", f.blocks[bi].instrs[ii].callee);
+                    }
+                    drop list_push(diags, CompilerDiag{
+                        code: 2002i32,
+                        is_error: true,
+                        file_path: string_concat(npk_file, ""),
+                        line: f.blocks[bi].instrs[ii].dbg_line,
+                        col: f.blocks[bi].instrs[ii].dbg_col,
+                        asm_line: 0i32,
+                        message: move(msg)
+                    });
+                }
+            }
+            ii = ii + 1i64;
+        }
+        bi = bi + 1i64;
+    }
+
+    List<Sm83Item>:coal = raw coalesce_sm83_items(items);
+    List<Sm83Item>:rel_items = raw relax_branches_monotone(coal);
+    string:sec_nm = string_concat("Code_", ff.asm_fn_sym);
+
+    pass Sm83Fn{
+        llvm_name: string_concat(f.llvm_name, ""),
+        asm_fn_sym: string_concat(ff.asm_fn_sym, ""),
+        section_name: move(sec_nm),
+        section_kind: string_concat(be.section_kind, ""),
+        bank: be.bank,
+        root: ff.root,
+        is_isr_wrapper: false,
+        vector_hex: "",
+        npk_file: string_concat(npk_file, ""),
+        items: move(rel_items)
+    };
+};
+
+func:is_single_block_leaf = bool(Sm83Fn:sf) never fails {
+    int64:i = 0i64;
+    while (i < sf.items.count) decreases (sf.items.count - i) {
+        if (sf.items[i].is_call) {
+            pass false;
+        }
+        if (sf.items[i].is_branch && (!(raw str_starts(sf.items[i].target_label, ".l_whb_")))) {
+            pass false;
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:find_sm83_fn_idx = int32(List<Sm83Fn>:fns, string:llvm_name) never fails {
+    int64:i = 0i64;
+    while (i < fns.count) decreases (fns.count - i) {
+        if (string_equals(fns[i].llvm_name, llvm_name)) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+func:append_sm83_fn_asm = NIL(
+    StrBuf->:sb,
+    int32->:cur_line,
+    List<SourceMapRow>->:smap,
+    Sm83Fn:sf
+) never fails {
+    string:sec_hdr = string_concat("SECTION \"", string_concat(sf.section_name, string_concat("\", ", sf.section_kind)));
+    drop strbuf_line(sb, sec_hdr);
+    <-cur_line = (<-cur_line) + 1i32;
+
+    int64:i = 0i64;
+    while (i < sf.items.count) decreases (sf.items.count - i) {
+        if (sf.items[i].kind == Sm83ItemKind.Label) {
+            string:colons = ":";
+            if (sf.items[i].global_export) { colons = "::"; }
+            drop strbuf_line(sb, string_concat(sf.items[i].text, colons));
+            <-cur_line = (<-cur_line) + 1i32;
+        } else {
+            if (sf.items[i].kind == Sm83ItemKind.Comment) {
+                drop strbuf_line(sb, string_concat("    ; ", sf.items[i].text));
+                <-cur_line = (<-cur_line) + 1i32;
+            } else {
+                drop strbuf_line(sb, string_concat("    ", sf.items[i].text));
+                drop list_push(smap, SourceMapRow{
+                    asm_line: <-cur_line,
+                    section_name: string_concat(sf.section_name, ""),
+                    npk_file: string_concat(sf.npk_file, ""),
+                    npk_line: sf.items[i].dbg_line,
+                    npk_col: sf.items[i].dbg_col
+                });
+                <-cur_line = (<-cur_line) + 1i32;
+            }
+        }
+        i = i + 1i64;
+    }
+    drop strbuf_line(sb, "");
+    <-cur_line = (<-cur_line) + 1i32;
+    pass NIL;
+};
+
+func:global_is_referenced = bool(List<Sm83Fn>:fns, string:asm_gsym) never fails {
+    int64:fi = 0i64;
+    while (fi < fns.count) decreases (fns.count - fi) {
+        int64:ii = 0i64;
+        while (ii < fns[fi].items.count) decreases (fns[fi].items.count - ii) {
+            if ((raw find_sub_from(fns[fi].items[ii].text, asm_gsym, 0i64)) >= 0i64) {
+                pass true;
+            }
+            ii = ii + 1i64;
+        }
+        fi = fi + 1i64;
+    }
+    pass false;
+};
+
+pub func:emit_sm83_program = EmittedProgram(
+    LlModule:m,
+    CartManifest:cm,
+    CallGraph:cg,
+    FramePlan:fp,
+    List<FnAbiSig>:abi_sigs,
+    BankPlan:bp
+) never fails {
+    // 1. Lower every reachable function to `Sm83Fn`
+    List<Sm83Fn>:raw_fns = raw list_init::<Sm83Fn>(m.fns.count + 1i64);
+    List<CompilerDiag>:emit_diags = raw list_init::<CompilerDiag>(4i64);
+    int64:fi = 0i64;
+    while (fi < m.fns.count) decreases (m.fns.count - fi) {
+        bool:reachable = (fi < cg.nodes.count) && (cg.nodes[fi].root_mask != 0i32) && (!(raw is_hw_or_llvm_intrinsic(m.fns[fi].llvm_name)));
+        if (reachable) {
+            drop list_push(@raw_fns, raw lower_single_fn(
+                m.fns[fi],
+                fp.fn_frames[fi],
+                abi_sigs[fi],
+                bp.fns[fi],
+                cm,
+                m.globals,
+                abi_sigs,
+                bp,
+                m.source_file,
+                @emit_diags
+            ));
+        }
+        fi = fi + 1i64;
+    }
+
+    // 2. Propagate transitive register/flag clobber bitmasks across the call graph
+    List<Sm83Fn>:fns = raw propagate_call_clobbers(raw_fns);
+
+    // 3. Resolve entry hooks & synthesize hardware ISR wrappers
+    string:sym_init   = "";
+    string:sym_update = "";
+    if ((cg.idx_init >= 0i32) && ((cg.idx_init => int64) < fp.fn_frames.count)) {
+        sym_init = string_concat(fp.fn_frames[cg.idx_init => int64].asm_fn_sym, "");
+    }
+    if ((cg.idx_update >= 0i32) && ((cg.idx_update => int64) < fp.fn_frames.count)) {
+        sym_update = string_concat(fp.fn_frames[cg.idx_update => int64].asm_fn_sym, "");
+    }
+
+    List<Sm83Fn>:isrs = raw list_init::<Sm83Fn>(5i64);
+    string:isr_vbl_sym = "";
+    string:isr_sta_sym = "";
+    string:isr_tim_sym = "";
+    string:isr_ser_sym = "";
+    string:isr_joy_sym = "";
+
+    if (cg.idx_vblank >= 0i32) {
+        int32:si = raw find_sm83_fn_idx(fns, m.fns[cg.idx_vblank => int64].llvm_name);
+        if (si >= 0i32) {
+            uint8:tc = raw fn_direct_clobber(fns[si => int64]);
+            isr_vbl_sym = "f_nitgb_isr_vblank";
+            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.VBlankRoot, "$0040", isr_vbl_sym, "ROM0_Isr_VBlank", fns[si => int64], tc, false, true, m.source_file));
+        }
+    }
+    if (cg.idx_stat >= 0i32) {
+        int32:si2 = raw find_sm83_fn_idx(fns, m.fns[cg.idx_stat => int64].llvm_name);
+        if (si2 >= 0i32) {
+            uint8:tc2 = raw fn_direct_clobber(fns[si2 => int64]);
+            bool:inl2 = raw is_single_block_leaf(fns[si2 => int64]);
+            isr_sta_sym = "f_nitgb_isr_stat";
+            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.StatRoot, "$0048", isr_sta_sym, "ROM0_Isr_Stat", fns[si2 => int64], tc2, inl2, false, m.source_file));
+        }
+    }
+    if (cg.idx_timer >= 0i32) {
+        int32:si3 = raw find_sm83_fn_idx(fns, m.fns[cg.idx_timer => int64].llvm_name);
+        if (si3 >= 0i32) {
+            uint8:tc3 = raw fn_direct_clobber(fns[si3 => int64]);
+            bool:inl3 = raw is_single_block_leaf(fns[si3 => int64]);
+            isr_tim_sym = "f_nitgb_isr_timer";
+            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.TimerRoot, "$0050", isr_tim_sym, "ROM0_Isr_Timer", fns[si3 => int64], tc3, inl3, false, m.source_file));
+        }
+    }
+    if (cg.idx_serial >= 0i32) {
+        int32:si4 = raw find_sm83_fn_idx(fns, m.fns[cg.idx_serial => int64].llvm_name);
+        if (si4 >= 0i32) {
+            uint8:tc4 = raw fn_direct_clobber(fns[si4 => int64]);
+            isr_ser_sym = "f_nitgb_isr_serial";
+            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.SerialJoyRoot, "$0058", isr_ser_sym, "ROM0_Isr_Serial", fns[si4 => int64], tc4, false, false, m.source_file));
+        }
+    }
+    if (cg.idx_joypad >= 0i32) {
+        int32:si5 = raw find_sm83_fn_idx(fns, m.fns[cg.idx_joypad => int64].llvm_name);
+        if (si5 >= 0i32) {
+            uint8:tc5 = raw fn_direct_clobber(fns[si5 => int64]);
+            isr_joy_sym = "f_nitgb_isr_joypad";
+            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.SerialJoyRoot, "$0060", isr_joy_sym, "ROM0_Isr_Joypad", fns[si5 => int64], tc5, false, false, m.source_file));
+        }
+    }
+
+    // 4. Assemble dual-assembler-compatible SM83 `.asm` file + 1-based `SourceMapV1`
+    StrBuf:sb = raw strbuf_new(512i64);
+    List<SourceMapRow>:smap = raw list_init::<SourceMapRow>(256i64);
+    int32:cur_line = 1i32;
+
+    drop strbuf_line(@sb, "; Generated by nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)");
+    drop strbuf_line(@sb, "; Made with Gemini 4 Carbon");
+    drop strbuf_line(@sb, "; Targets nitsm83 and RGBDS 1.0.4 SM83 assembly rules");
+    drop strbuf_line(@sb, "");
+    cur_line = cur_line + 4i32;
+
+    string:crt0_txt = raw emit_crt0_and_runtime_asm(
+        cm, sym_init, sym_update, isr_vbl_sym, isr_sta_sym, isr_tim_sym, isr_ser_sym, isr_joy_sym, bp.uses_trampoline
+    );
+    drop strbuf_put(@sb, crt0_txt);
+    cur_line = cur_line + (raw count_newlines_in_str(crt0_txt));
+
+    // HRAM & WRAM0 disjoint static frames
+    drop strbuf_put(@sb, fp.hram_sections_asm);
+    cur_line = cur_line + (raw count_newlines_in_str(fp.hram_sections_asm));
+    drop strbuf_put(@sb, fp.wram_sections_asm);
+    cur_line = cur_line + (raw count_newlines_in_str(fp.wram_sections_asm));
+
+    // Referenced ROM constants & mutable globals (`db $XX, ...`, 16 bytes per line, zero string literals)
+    int64:gi = 0i64;
+    while (gi < m.globals.count) decreases (m.globals.count - gi) {
+        string:gsym = "";
+        if (m.globals[gi].is_constant) {
+            gsym = raw mangle_rom_const(m.globals[gi].llvm_name);
+        } else {
+            gsym = raw mangle_wram_var(m.globals[gi].llvm_name);
+        }
+        if (raw global_is_referenced(fns, gsym)) {
+            if (m.globals[gi].has_nonzero_mut_init) {
+                drop list_push(@emit_diags, raw make_diag(
+                    2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                    string_concat("NITGB-LOWER-002: Mutable WRAM global has non-zero or unsupported initializer (boot zeroes WRAM0): ", m.globals[gi].llvm_name)
+                ));
+            } else {
+                if (m.globals[gi].has_ptr_or_bad_ty) {
+                    drop list_push(@emit_diags, raw make_diag(
+                        2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                        string_concat("NITGB-LOWER-002: Referenced global has unsupported type or unparsed constant initializer: ", m.globals[gi].llvm_name)
+                    ));
+                }
+            }
+            if (m.globals[gi].is_constant) {
+                string:gsec_kind = "ROM0";
+                int32:gbk = m.globals[gi].rom_bank;
+                if (gbk != 0i32) {
+                    if ((gbk < 0i32) || cm.tiny_32k || (gbk >= cm.rom_banks) ||
+                        ((cm.mapper == CartMapper.Mbc1) && ((gbk == 32i32) || (gbk == 64i32) || (gbk == 96i32)))) {
+                        drop list_push(@emit_diags, raw make_diag(
+                            2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                            string_concat("NITGB-LOWER-002: ROM constant bank tag exceeds cartridge rom_banks or hits MBC1 bank hole: ", m.globals[gi].llvm_name)
+                        ));
+                    } else {
+                        gsec_kind = string_concat("ROMX, BANK[", string_concat(int_to_string(gbk => int64), "]"));
+                    }
+                }
+                drop strbuf_line(@sb, string_concat("SECTION \"Const_", string_concat(gsym, string_concat("\", ", gsec_kind))));
+                drop strbuf_line(@sb, string_concat(gsym, "::"));
+                cur_line = cur_line + 2i32;
+                int64:nb = m.globals[gi].init_bytes.count;
+                if (nb == 0i64) {
+                    drop strbuf_line(@sb, "    db $00");
+                    cur_line = cur_line + 1i32;
+                } else {
+                    int64:bi2 = 0i64;
+                    while (bi2 < nb) decreases (nb - bi2) {
+                        string:dbln = "    db ";
+                        int64:col = 0i64;
+                        while ((col < 16i64) && ((bi2 + col) < nb)) decreases (16i64 - col) {
+                            if (col > 0i64) { dbln = string_concat(dbln, ", "); }
+                            dbln = string_concat(dbln, raw hex_u8(m.globals[gi].init_bytes[bi2 + col] => int32));
+                            col = col + 1i64;
+                        }
+                        drop strbuf_line(@sb, dbln);
+                        cur_line = cur_line + 1i32;
+                        bi2 = bi2 + col;
+                    }
+                }
+                drop strbuf_line(@sb, "");
+                cur_line = cur_line + 1i32;
+            } else {
+                drop strbuf_line(@sb, string_concat("SECTION \"Global_", string_concat(gsym, "\", WRAM0")));
+                drop strbuf_line(@sb, string_concat(gsym, "::"));
+                int32:gbsz = m.globals[gi].byte_size;
+                if (gbsz < 1i32) { gbsz = 1i32; }
+                drop strbuf_line(@sb, string_concat("    ds ", int_to_string(gbsz => int64)));
+                drop strbuf_line(@sb, "");
+                cur_line = cur_line + 4i32;
+            }
+        }
+        gi = gi + 1i64;
+    }
+
+    // Emit ISR wrappers
+    int64:wi = 0i64;
+    while (wi < isrs.count) decreases (isrs.count - wi) {
+        drop append_sm83_fn_asm(@sb, @cur_line, @smap, isrs[wi]);
+        wi = wi + 1i64;
+    }
+
+    // Emit all reachable user & SDK functions
+    int64:sfi = 0i64;
+    while (sfi < fns.count) decreases (fns.count - sfi) {
+        drop append_sm83_fn_asm(@sb, @cur_line, @smap, fns[sfi]);
+        sfi = sfi + 1i64;
+    }
+
+    pass EmittedProgram{
+        asm_text: raw strbuf_finish(@sb),
+        sm83_fns: move(fns),
+        isr_wrappers: move(isrs),
+        source_map: move(smap),
+        diags: move(emit_diags)
+    };
+};

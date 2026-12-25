@@ -1,0 +1,98 @@
+// test_sdk_tokens.npk — Unit & `comptime` Verification Suite for `libnitgb` Capability Tokens & Redrawn Font (Track G, WP-23)
+
+mod:test_sdk_tokens;
+
+use "../../sdk/lib.npk".*;
+use "../../sdk/sim.npk".*;
+
+func:main = int32(cstring[]:_~argv) {
+    assert_static(comptime(ui_fits_20(0i32, 20i32)) == true);
+    assert_static(comptime(ui_fits_20(1i32, 19i32)) == true);
+    assert_static(comptime(ui_fits_20(6i32, 15i32)) == false);
+    assert_static(comptime(row_lo_i64(comptime(pack_px8(0i64, 0i64, 3i64, 1i64, 1i64, 3i64, 0i64, 0i64)))) == 60i64);
+    assert_static(comptime(row_hi_i64(comptime(pack_px8(0i64, 0i64, 3i64, 1i64, 1i64, 3i64, 0i64, 0i64)))) == 36i64);
+
+    // 1. Host DMG simulator VBlank cycle budget & CH3 Wave RAM silence check
+    DmgSimState:s = raw sim_new();
+    SimVBlankScope:vbl = raw sim_begin_vblank();
+    if (!(raw sim_oam_dma_flush(@vbl, @s))) { exit 10i32; }
+    if ((raw sim_vblank_tcycles_remaining(@vbl)) != 3912i32) { exit 11i32; }
+
+    s.obp0 = 208u8;
+    drop sim_restore_sprite_palettes(@s);
+    if (s.obp0 != 224u8) { exit 12i32; }
+
+    drop audio_silence_all();
+    drop sim_audio_silence(@s);
+    if (s.nr30 != 0u8) { exit 13i32; }
+
+    // 2. Down+A catwalk drop + `jet_armed` button-release latch test (CARBON CORE Bug #2)
+    JoyState:j = raw joy_init();
+    j = raw joy_step(j, PADF_DOWN | PADF_A);
+    if (!(raw joy_try_catwalk_drop(@j, true))) { exit 14i32; }
+    if (j.jet_armed) { exit 15i32; }
+    int32:fr = 0i32;
+    while (fr < 4i32) decreases (4i32 - fr) {
+        j = raw joy_step(j, PADF_A);
+        if (j.jet_armed) { exit 16i32; }
+        fr = fr + 1i32;
+    }
+    j = raw joy_step(j, 0u8);
+    if (!j.jet_armed) { exit 17i32; }
+
+    // 3. BCD 6-digit score arithmetic check (`250 + 975 = 1225`)
+    Bcd6:sc = raw bcd6_zero();
+    sc = raw bcd6_add_small(sc, 2u8, 5u8, 0u8);
+    sc = raw bcd6_add_small(sc, 9u8, 7u8, 5u8);
+    if ((sc.d3 != 1u8) || (sc.d2 != 2u8) || (sc.d1 != 2u8) || (sc.d0 != 5u8)) {
+        exit 18i32;
+    }
+
+    // 4. Redrawn 64-glyph 7x7 geometric font invariant check (bit-0 == 0 on all 512 bytes, row-7 == 0 on all 64 glyphs)
+    if (K_NITGB_FONT8X8_1BPP.len != 512i64) { exit 19i32; }
+    int64:gl = 0i64;
+    while (gl < 64i64) decreases (64i64 - gl) {
+        int64:base = gl * 8i64;
+        uint8:ink_or = 0u8;
+        int64:rw = 0i64;
+        while (rw < 8i64) decreases (8i64 - rw) {
+            uint8:row_b = K_NITGB_FONT8X8_1BPP[base + rw];
+            // Rightmost inter-glyph spacing column (bit 0) MUST be clear on every row
+            if ((row_b & 1u8) != 0u8) { exit 20i32; }
+            ink_or = ink_or | row_b;
+            rw = rw + 1i64;
+        }
+        // Bottom baseline spacing row (row 7) MUST be clear on every glyph
+        if (K_NITGB_FONT8X8_1BPP[base + 7i64] != 0u8) { exit 21i32; }
+        // Space (glyph 0) must be blank; printable glyphs 1..63 ('!'..'_') must be non-blank
+        if (gl == 0i64) {
+            if (ink_or != 0u8) { exit 22i32; }
+        } else {
+            if (ink_or == 0u8) { exit 23i32; }
+        }
+        gl = gl + 1i64;
+    }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

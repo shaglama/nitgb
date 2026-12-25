@@ -1,0 +1,11 @@
+# Rung 5: 64 KiB 4-Bank MBC5 Cartridge with Cross-Bank `f_nitgb_bcall` Trampoline
+[cartridge]
+title = "MBC5 BANKED"
+entry = "main.npk"
+cartridge = "mbc5"
+rom_banks = 4
+tiny = false
+strict_wcet = true
+fn_init = "on_init"
+fn_update = "on_update"
+fn_vblank = "on_vblank"

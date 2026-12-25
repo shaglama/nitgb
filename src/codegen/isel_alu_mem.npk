@@ -1,0 +1,372 @@
+// isel_alu_mem.npk — 8/16-Bit SM83 ALU, Casts, GEP & Memory Instruction Selector (Track E, WP-26)
+// Enforces Sharp SM83 carry/borrow & sign-extension invariants:
+//   - Two's-complement 16-bit constant offset `HL += imm` uses `add a, LOW(imm)` + `adc a, HIGH(imm)`
+//     so `$0105 + (-1) == $0104` across every 256-byte page boundary (never `adc a, 0` on signed offsets!).
+//   - Variable signed 8->16 `sext` computes high sign byte (`rlca; sbc a, a; ld h, a`) strictly BEFORE
+//     any low-byte `add` so `rlca`/`sbc` never clobbers low-byte carry.
+//   - Unbroken `sub e` -> `sbc a, d` 16-bit borrow chain with zero intervening flag-mutating ops.
+//   - 16-bit GEP array/struct strides (`256 <= sc <= 32767`) emit a 16-bit shift-and-add loop (`.l_gepm16_*`).
+
+mod:isel_alu_mem;
+
+use "../core/mangle.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "./sm83_mir.npk".*;
+
+func:direct_ptr_sym = string(FnFrame:ff, List<LlGlobal>:globals, LlOperand:ptr_op) never fails {
+    if (ptr_op.kind == OpKind.Global) {
+        pass (raw resolve_global_asm_sym(globals, ptr_op.sym));
+    }
+    if (ptr_op.kind == OpKind.Reg) {
+        SlotBinding:sb = raw lookup_slot_binding(ff, ptr_op.sym);
+        if (sb.is_folded_state || sb.is_alloca_buf) {
+            pass string_concat(sb.asm_sym, "");
+        }
+    }
+    pass "";
+};
+
+// Emits `HL = HL + imm16` using exact two's-complement low/high bytes (`$0105 + (-1) -> + $FFFF == $0104`).
+pub func:emit_hl_add_imm16 = NIL(List<Sm83Item>->:out, int32:imm16, int32:ln, int32:cl) never fails {
+    int32:u = imm16 & 65535i32;
+    if (u == 0i32) { pass NIL; }
+    if (u == 1i32) {
+        drop mir_emit_insn(out, "inc hl", 1i32, 8i32, PAIR_HL, ln, cl);
+        pass NIL;
+    }
+    if (u == 65535i32) {
+        drop mir_emit_insn(out, "dec hl", 1i32, 8i32, PAIR_HL, ln, cl);
+        pass NIL;
+    }
+    int32:lo = u & 255i32;
+    int32:hi = (u >> 8i32) & 255i32;
+    drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, string_concat("add a, ", raw hex_u8(lo)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+    drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, string_concat("adc a, ", raw hex_u8(hi)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+    drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+    pass NIL;
+};
+
+pub func:isel_alu_or_mem = bool(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+
+    // 1. `Alloca`: static buffer address is bound directly in `SlotBinding.is_alloca_buf`; zero runtime code!
+    if ((ins.op == LlOp.Alloca) || (ins.op == LlOp.Nop)) {
+        pass true;
+    }
+
+    // 2. `Move`, `Trunc`, `ZExt`, `SExt`
+    if (ins.op == LlOp.Move) {
+        if (ins.dst_bits <= 8i32) {
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+            if (ins.dst_bits == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if (ins.op == LlOp.Trunc) {
+        if (ins.dst_bits >= 16i32) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+        drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        if (ins.dst_bits == 1i32) {
+            drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        }
+        drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.ZExt) {
+        if (ins.a.bit_width >= 16i32) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+        drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        if (ins.a.bit_width == 1i32) {
+            drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        }
+        if (ins.dst_bits <= 8i32) {
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, "ld h, $00", 2i32, 8i32, CLOB_H, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if (ins.op == LlOp.SExt) {
+        if (ins.a.bit_width >= 16i32) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+        drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        if (ins.a.bit_width == 1i32) {
+            // `i1 0 -> $0000`, `i1 1 -> $FFFF`
+            drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "rrca", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "sbc a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            if (ins.dst_bits <= 8i32) {
+                drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            } else {
+                drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+                drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            }
+            pass true;
+        }
+        // `i8 -> i16`: compute sign high byte via `rlca; sbc a, a` cleanly
+        drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+        drop mir_emit_insn(out, "rlca", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "sbc a, a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    // 3. 8-bit & 16-bit `Add`, `Sub`, `And`, `Or`, `Xor`
+    if ((ins.op == LlOp.Add) || (ins.op == LlOp.Sub) || (ins.op == LlOp.And) || (ins.op == LlOp.Or) || (ins.op == LlOp.Xor)) {
+        if (ins.dst_bits <= 8i32) {
+            if (ins.b.kind == OpKind.Imm) {
+                int32:imm8 = ins.b.imm & 255i32;
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                if (ins.op == LlOp.Add) {
+                    if (imm8 == 1i32) {
+                        drop mir_emit_insn(out, "inc a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    } else {
+                        if (imm8 != 0i32) {
+                            drop mir_emit_insn(out, string_concat("add a, ", raw hex_u8(imm8)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                        }
+                    }
+                } else { if (ins.op == LlOp.Sub) {
+                    if (imm8 == 1i32) {
+                        drop mir_emit_insn(out, "dec a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    } else {
+                        if (imm8 != 0i32) {
+                            drop mir_emit_insn(out, string_concat("sub ", raw hex_u8(imm8)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                        }
+                    }
+                } else { if (ins.op == LlOp.And) {
+                    drop mir_emit_insn(out, string_concat("and ", raw hex_u8(imm8)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                } else { if (ins.op == LlOp.Or) {
+                    if (imm8 != 0i32) {
+                        drop mir_emit_insn(out, string_concat("or ", raw hex_u8(imm8)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    }
+                } else { if (ins.op == LlOp.Xor) {
+                    if (imm8 == 255i32) {
+                        drop mir_emit_insn(out, "cpl", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    } else {
+                        if (imm8 != 0i32) {
+                            drop mir_emit_insn(out, string_concat("xor ", raw hex_u8(imm8)), 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                        }
+                    }
+                }}}}}
+            } else {
+                // Park RHS `b` in `B` first, then load LHS `a` into `A` so `a - b` order is exact!
+                drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+                drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                if (ins.op == LlOp.Add) { drop mir_emit_insn(out, "add a, b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.Sub) { drop mir_emit_insn(out, "sub b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.And) { drop mir_emit_insn(out, "and b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.Or)  { drop mir_emit_insn(out, "or b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+                if (ins.op == LlOp.Xor) { drop mir_emit_insn(out, "xor b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl); }
+            }
+            if (ins.dst_bits == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+
+        // 16-bit `Add`, `Sub`, `And`, `Or`, `Xor`
+        if ((ins.op == LlOp.Add) && (ins.b.kind == OpKind.Imm)) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop emit_hl_add_imm16(out, ins.b.imm, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+        if ((ins.op == LlOp.Sub) && (ins.b.kind == OpKind.Imm)) {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop emit_hl_add_imm16(out, 0i32 - ins.b.imm, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+
+        drop mir_load_u16_to_de(out, ff, globals, ins.b, ln, cl);
+        drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+        if (ins.op == LlOp.Add) {
+            drop mir_emit_insn(out, "add hl, de", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+        } else { if (ins.op == LlOp.Sub) {
+            // Unbroken 16-bit `HL - DE` borrow chain!
+            drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        } else {
+            string:bop = "and ";
+            if (ins.op == LlOp.Or)  { bop = "or "; }
+            if (ins.op == LlOp.Xor) { bop = "xor "; }
+            drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat(bop, "e"), 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, string_concat(bop, "d"), 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        }}
+        drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    // 4. `Gep`: `dst = base_ptr + gep_const_off + (idx * gep_idx_scale)`
+    if (ins.op == LlOp.Gep) {
+        SlotBinding:dst_sb = raw lookup_slot_binding(ff, ins.dst);
+        if (dst_sb.is_folded_state) {
+            pass true; // Constant-offset GEP folded symbolically into `v_game_state + K`!
+        }
+        if (ins.b.kind != OpKind.None) {
+            int32:sc = ins.gep_idx_scale;
+            if ((sc <= 0i32) || (sc > 32767i32)) {
+                pass false; // Fail closed on invalid stride (`2002`)
+            }
+            drop mir_load_u16_to_de(out, ff, globals, ins.b, ln, cl);
+            if ((sc == 2i32) || (sc == 4i32) || (sc == 8i32) || (sc == 16i32)) {
+                int32:tmp_sc = sc;
+                while (tmp_sc > 1i32) decreases tmp_sc {
+                    drop mir_emit_insn(out, "sla e", 2i32, 8i32, CLOB_E | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "rl d", 2i32, 8i32, CLOB_D | CLOB_F, ln, cl);
+                    tmp_sc = tmp_sc / 2i32;
+                }
+            } else {
+                if ((sc > 1i32) && (sc <= 255i32)) {
+                    // Bounded 8-bit scale multiply (`2..255`): `HL = DE * sc`, then move `HL -> DE`
+                    int32:lbl_seq = <-uid_counter;
+                    <-uid_counter = lbl_seq + 1i32;
+                    string:l_loop = string_concat(".l_gepmul_", int_to_string(lbl_seq => int64));
+                    string:l_skip = string_concat(".l_gepskp_", int_to_string(lbl_seq => int64));
+                    drop mir_emit_insn(out, "ld hl, $0000", 3i32, 12i32, PAIR_HL, ln, cl);
+                    drop mir_emit_insn(out, string_concat("ld a, ", raw hex_u8(sc)), 2i32, 8i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "ld b, $08", 2i32, 8i32, CLOB_B, ln, cl);
+                    drop mir_emit_label(out, l_loop, false, ln, cl);
+                    drop mir_emit_insn(out, "srl a", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_jr(out, Sm83Cond.NC, l_skip, ln, cl);
+                    drop mir_emit_insn(out, "add hl, de", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+                    drop mir_emit_label(out, l_skip, false, ln, cl);
+                    drop mir_emit_insn(out, "sla e", 2i32, 8i32, CLOB_E | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "rl d", 2i32, 8i32, CLOB_D | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "dec b", 1i32, 4i32, CLOB_B | CLOB_F, ln, cl);
+                    drop mir_emit_jr(out, Sm83Cond.NZ, l_loop, ln, cl);
+                    drop mir_emit_insn(out, "ld d, h", 1i32, 4i32, CLOB_D, ln, cl);
+                    drop mir_emit_insn(out, "ld e, l", 1i32, 4i32, CLOB_E, ln, cl);
+                } else {
+                    if (sc >= 256i32) {
+                        // Bounded 16-bit scale multiply (`256..32767`): `HL = DE * BC`, then move `HL -> DE`
+                        int32:lbl_seq16 = <-uid_counter;
+                        <-uid_counter = lbl_seq16 + 1i32;
+                        string:l_loop16 = string_concat(".l_gepm16_", int_to_string(lbl_seq16 => int64));
+                        string:l_skip16 = string_concat(".l_geps16_", int_to_string(lbl_seq16 => int64));
+                        drop mir_emit_insn(out, "ld hl, $0000", 3i32, 12i32, PAIR_HL, ln, cl);
+                        drop mir_emit_insn(out, string_concat("ld bc, ", raw hex_u16(sc)), 3i32, 12i32, PAIR_BC, ln, cl);
+                        drop mir_emit_insn(out, "ld a, $10", 2i32, 8i32, CLOB_A, ln, cl);
+                        drop mir_emit_label(out, l_loop16, false, ln, cl);
+                        drop mir_emit_insn(out, "srl b", 2i32, 8i32, CLOB_B | CLOB_F, ln, cl);
+                        drop mir_emit_insn(out, "rr c", 2i32, 8i32, CLOB_C | CLOB_F, ln, cl);
+                        drop mir_emit_jr(out, Sm83Cond.NC, l_skip16, ln, cl);
+                        drop mir_emit_insn(out, "add hl, de", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+                        drop mir_emit_label(out, l_skip16, false, ln, cl);
+                        drop mir_emit_insn(out, "sla e", 2i32, 8i32, CLOB_E | CLOB_F, ln, cl);
+                        drop mir_emit_insn(out, "rl d", 2i32, 8i32, CLOB_D | CLOB_F, ln, cl);
+                        drop mir_emit_insn(out, "dec a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                        drop mir_emit_jr(out, Sm83Cond.NZ, l_loop16, ln, cl);
+                        drop mir_emit_insn(out, "ld d, h", 1i32, 4i32, CLOB_D, ln, cl);
+                        drop mir_emit_insn(out, "ld e, l", 1i32, 4i32, CLOB_E, ln, cl);
+                    }
+                }
+            }
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "add hl, de", 1i32, 8i32, PAIR_HL | CLOB_F, ln, cl);
+        } else {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+        }
+        if (ins.gep_const_off != 0i32) {
+            drop emit_hl_add_imm16(out, ins.gep_const_off, ln, cl);
+        }
+        drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    // 5. `Load`: `dst = *ptr`
+    if (ins.op == LlOp.Load) {
+        string:dsym = raw direct_ptr_sym(ff, globals, ins.a);
+        if ((ins.dst_bits <= 8i32) && (dsym.len > 0i64)) {
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(dsym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            if (ins.dst_bits == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+        drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+        if (ins.dst_bits <= 8i32) {
+            drop mir_emit_insn(out, "ld a, [hl]", 1i32, 8i32, CLOB_A, ln, cl);
+            if (ins.dst_bits == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop mir_emit_insn(out, "ld a, [hl+]", 1i32, 8i32, CLOB_A | PAIR_HL, ln, cl);
+            drop mir_emit_insn(out, "ld h, [hl]", 1i32, 8i32, CLOB_H, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    // 6. `Store`: `*ptr = val` (`ins.a` = val, `ins.b` = ptr)
+    if (ins.op == LlOp.Store) {
+        if (ins.a.bit_width <= 8i32) {
+            string:dsym2 = raw direct_ptr_sym(ff, globals, ins.b);
+            if (dsym2.len > 0i64) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                drop mir_emit_insn(out, string_concat("ld [", string_concat(dsym2, "], a")), 3i32, 16i32, 0u8, ln, cl);
+                pass true;
+            }
+            drop mir_load_u16_to_hl(out, ff, globals, ins.b, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+            drop mir_emit_insn(out, "ld [hl], a", 1i32, 8i32, 0u8, ln, cl);
+        } else {
+            drop mir_load_u16_to_de(out, ff, globals, ins.a, ln, cl);
+            drop mir_load_u16_to_hl(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld [hl+], a", 1i32, 8i32, PAIR_HL, ln, cl);
+            drop mir_emit_insn(out, "ld [hl], d", 1i32, 8i32, 0u8, ln, cl);
+        }
+        pass true;
+    }
+
+    pass false;
+};

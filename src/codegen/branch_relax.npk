@@ -1,0 +1,83 @@
+// branch_relax.npk — Monotonic Fixed-Point `jr` (`[-128..+127]`) -> `jp` Branch Relaxer (Track E, WP-31)
+// Monotonic section-offset relaxation invariant:
+//   Iteratively recomputes exact section byte offsets and promotes any out-of-range 2-byte `jr`
+//   to a 3-byte `jp` until a complete pass makes ZERO promotions (never demotes `jp` -> `jr`).
+
+mod:branch_relax;
+
+use "../contracts/sm83_ir.npk".*;
+use "./sm83_mir.npk".*;
+
+func:lookup_label_offset = int32(List<Sm83Item>:items, List<int32>:offsets, string:lbl) never fails {
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        if ((items[i].kind == Sm83ItemKind.Label) && string_equals(items[i].text, lbl)) {
+            pass offsets[i];
+        }
+        i = i + 1i64;
+    }
+    pass -999999i32;
+};
+
+pub func:relax_branches_monotone = List<Sm83Item>(List<Sm83Item>:src) never fails {
+    List<Sm83Item>:cur = raw list_init::<Sm83Item>(src.count + 1i64);
+    int64:i = 0i64;
+    while (i < src.count) decreases (src.count - i) {
+        drop list_push(@cur, Sm83Item{
+            kind: src[i].kind,
+            text: string_concat(src[i].text, ""),
+            global_export: src[i].global_export,
+            byte_len: src[i].byte_len,
+            tcycles: src[i].tcycles,
+            clob_mask: src[i].clob_mask,
+            push_pair_mask: src[i].push_pair_mask,
+            pop_pair_mask: src[i].pop_pair_mask,
+            is_branch: src[i].is_branch,
+            is_rel_jr: src[i].is_rel_jr,
+            cond: src[i].cond,
+            target_label: string_concat(src[i].target_label, ""),
+            is_call: src[i].is_call,
+            callee_sym: string_concat(src[i].callee_sym, ""),
+            is_ret: src[i].is_ret,
+            is_reti: src[i].is_reti,
+            triggers_oam_dma: src[i].triggers_oam_dma,
+            dbg_line: src[i].dbg_line,
+            dbg_col: src[i].dbg_col
+        });
+        i = i + 1i64;
+    }
+
+    int64:max_passes = cur.count + 2i64;
+    bool:changed = true;
+    int64:p = 0i64;
+    while (changed && (p < max_passes)) decreases (max_passes - p) {
+        p = p + 1i64;
+        changed = false;
+
+        List<int32>:offsets = raw list_init::<int32>(cur.count + 1i64);
+        int32:running = 0i32;
+        int64:k = 0i64;
+        while (k < cur.count) decreases (cur.count - k) {
+            drop list_push(@offsets, running);
+            running = running + cur[k].byte_len;
+            k = k + 1i64;
+        }
+
+        k = 0i64;
+        while (k < cur.count) decreases (cur.count - k) {
+            if (cur[k].is_branch && cur[k].is_rel_jr) {
+                int32:tgt_off = raw lookup_label_offset(cur, offsets, cur[k].target_label);
+                if ((tgt_off < 0i32) || (!(raw can_use_jr(offsets[k], tgt_off)))) {
+                    cur[k].is_rel_jr = false;
+                    cur[k].byte_len = 3i32;
+                    cur[k].tcycles = 16i32;
+                    cur[k].text = string_concat("jp ", string_concat(raw cond_mnemonic_prefix(cur[k].cond), cur[k].target_label));
+                    changed = true;
+                }
+            }
+            k = k + 1i64;
+        }
+    }
+
+    pass cur;
+};

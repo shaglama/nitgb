@@ -1,0 +1,191 @@
+// isel_harness.npk — Real SM83 Emulated Execution Oracle Cartridge for 8/16-Bit Signed/Unsigned Math (WP-41)
+// Compiles via `npkc -> opt -> nitgb-core -> RGBDS/nitsm83` and executes inside headless `PyBoy 2.9.1`,
+// reading a runtime MMIO zero (`R_SCY`) and threading `^ rt_z16` barriers through every intermediate value
+// so `instcombine` cannot algebraically cancel or constant-fold any instruction under test,
+// writing SM83-computed results into `IselState` (`v_game_state` at `$C100`) for `oracle_isel_exhaustive.py`.
+
+mod:isel_harness;
+
+use "../../sdk/lib.npk".*;
+
+pub struct:IselState = {
+    uint8:ready_magic;     // Offset 0: `$A5` once all checks pass (`$EE` on failure)
+    uint8:fail_code;       // Offset 1: `0` if all checks pass, `1..N` on first mismatch
+    uint8:u8_cases_hi;     // Offset 2: high byte of verified 16-bit page-crossing cases
+    uint8:u8_cases_lo;     // Offset 3: low byte of verified 16-bit page-crossing cases
+    int16:last_res16;      // Offset 4..5: last 16-bit result inspected by host
+};
+
+// Separate functions (never inlined by intra-procedural SM83 `opt`) exercising `zext i16 -> i64` and `sext i16 -> i64`
+// on values > 255 (`300` = `$012C` and `-300` = `$FED4`) after `ll_narrow` narrows `i64 -> i16` (`A5-1`).
+func:widen_u16_to_i64 = int64(uint16:x) never fails {
+    pass (x => int64);
+};
+
+func:widen_i16_to_i64 = int64(int16:x) never fails {
+    pass (x => int64);
+};
+
+func:check_page_cross_imm = bool(int16:base, int8:delta8, int16:rt_z16) never fails {
+    // Thread `^ rt_z16` (`R_SCY == 0` at runtime, opaque to `opt`) through every intermediate sum
+    // so `instcombine` cannot fold `(base + (-1)) + 1` or `(base + sext_d) - sext_d` to `true`!
+    int16:m1   = (base +% -1i16) ^ rt_z16;
+    int16:p1   = (base +% 1i16) ^ rt_z16;
+    int16:m2   = (base +% -2i16) ^ rt_z16;
+    int16:m128 = (base +% -128i16) ^ rt_z16;
+    int16:p127 = (base +% 127i16) ^ rt_z16;
+    if ((m1 +% 1i16) != base)     { pass false; }
+    if ((p1 -% 1i16) != base)     { pass false; }
+    if ((m2 +% 2i16) != base)     { pass false; }
+    if ((m128 +% 128i16) != base) { pass false; }
+    if ((p127 -% 127i16) != base) { pass false; }
+
+    int16:sext_d = (delta8 => int16) ^ rt_z16;
+    int16:sum16  = (base +% sext_d) ^ rt_z16;
+    int16:back16 = sum16 -% sext_d;
+    if (back16 != base) { pass false; }
+
+    if (delta8 < 0i8) {
+        if (!(sum16 < base)) {
+            if (base >= -32600i16) { pass false; }
+        }
+    }
+    if (delta8 > 0i8) {
+        if (!(sum16 > base)) {
+            if (base <= 32600i16) { pass false; }
+        }
+    }
+    pass true;
+};
+
+// Exercises runtime-unfolded 8-bit & 16-bit signed comparisons, `SExt`, 16-bit borrow, `SDiv`/`SRem`, and `>255` 16->64 widening
+func:check_runtime_signed_ops = bool(int8:z8, int16:z16) {
+    // Signed 8-bit `<` across negative/positive sign boundary (`xor $80`)
+    int8:neg5 = -5i8 +% z8;
+    int8:pos3 = 3i8 +% z8;
+    if (!(neg5 < pos3)) { pass false; }
+    if (pos3 < neg5) { pass false; }
+
+    // Runtime `SExt i8 -> i16` + 16-bit page-crossing add (`$0105 + (-1) == $0104 == 260`)
+    int16:b261 = 261i16 +% z16;
+    int8:dm1   = -1i8 +% z8;
+    int16:r260 = b261 +% (dm1 => int16);
+    if (r260 != (260i16 +% z16)) { pass false; }
+
+    // Runtime 16-bit page-crossing subtract (`256 - 8 == 248`)
+    int16:wx  = 256i16 +% z16;
+    int16:cam = 8i16 +% z16;
+    if ((wx -% cam) != 248i16) { pass false; }
+
+    // Runtime two's-complement `SDiv` and `SRem` (8-bit, truncating toward zero)
+    int8:n107 = -107i8 +% z8;
+    int8:p107 = 107i8 +% z8;
+    int8:p10  = 10i8 +% z8;
+    int8:n10  = -10i8 +% z8;
+    if ((n107 / p10) != -10i8) { pass false; }
+    if ((n107 % p10) != -7i8)  { pass false; }
+    if ((p107 / n10) != -10i8) { pass false; }
+    if ((p107 % n10) != 7i8)   { pass false; }
+    if ((n107 / n10) != 10i8)  { pass false; }
+    if ((n107 % n10) != -7i8)  { pass false; }
+
+    // Runtime two's-complement `SDiv` and `SRem` (16-bit, truncating toward zero)
+    int16:n1027 = -1027i16 +% z16;
+    int16:p1027 = 1027i16 +% z16;
+    int16:p10w  = 10i16 +% z16;
+    int16:n10w  = -10i16 +% z16;
+    if ((n1027 / p10w) != -102i16) { pass false; }
+    if ((n1027 % p10w) != -7i16)   { pass false; }
+    if ((p1027 / n10w) != -102i16) { pass false; }
+    if ((p1027 % n10w) != 7i16)    { pass false; }
+    if ((n1027 / n10w) != 102i16)  { pass false; }
+    if ((n1027 % n10w) != -7i16)   { pass false; }
+
+    // Runtime `zext i16 -> i64` and `sext i16 -> i64` on values > 255 (`300` and `-300`)
+    if ((raw widen_u16_to_i64(300u16 +% (z16 =>! uint16))) != 300i64) { pass false; }
+    if ((raw widen_i16_to_i64(-300i16 +% z16)) != -300i64) { pass false; }
+
+    pass true;
+};
+
+pub func:on_init = NIL(LcdOffToken->:_~lcd, IselState->:s) never fails {
+    s.ready_magic = 0u8;
+    s.fail_code = 0u8;
+    s.u8_cases_hi = 0u8;
+    s.u8_cases_lo = 0u8;
+    s.last_res16 = 0i16;
+
+    // Load an opaque runtime zero from hardware `R_SCY` (`$FF42`) so `opt` cannot constant-fold test expressions
+    drop nitgb_hw_mmio_write(R_SCY, 0u8);
+    uint8:rt_u8 = raw nitgb_hw_mmio_read(R_SCY);
+    int8:rt_z8  = rt_u8 =>! int8;
+    int16:rt_z16 = (rt_u8 => uint16) =>! int16;
+
+    fixed uint16[6]:K_HI_BYTES = [0u16, 256u16, 32512u16, 32768u16, 65024u16, 65280u16];
+    fixed int8[6]:K_DELTAS = [(-127i8 - 1i8), -17i8, -1i8, 0i8, 1i8, 127i8];
+
+    uint16:verified = 0u16;
+    int64:hi_idx = 0i64;
+    while (hi_idx < 6i64) decreases (6i64 - hi_idx) {
+        uint16:hi_mask = K_HI_BYTES[hi_idx];
+        int32:lo = 0i32;
+        while (lo < 256i32) decreases (256i32 - lo) {
+            uint16:u_base = hi_mask | (lo =>! uint16);
+            int16:s_base = u_base =>! int16;
+            int64:di = 0i64;
+            while (di < 6i64) decreases (6i64 - di) {
+                if (!(raw check_page_cross_imm(s_base, K_DELTAS[di], rt_z16))) {
+                    s.fail_code = 1u8;
+                    s.last_res16 = s_base;
+                    s.ready_magic = 238u8;
+                    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BGON);
+                    pass NIL;
+                }
+                verified = verified +% 1u16;
+                di = di + 1i64;
+            }
+            lo = lo + 1i32;
+        }
+        hi_idx = hi_idx + 1i64;
+    }
+
+    if (!((check_runtime_signed_ops(rt_z8, rt_z16)) ?| false)) {
+        s.fail_code = 2u8;
+        s.ready_magic = 238u8;
+        drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BGON);
+        pass NIL;
+    }
+
+    int16:p260 = (261i16 +% rt_z16) +% ((-1i8 +% rt_z8) => int16);
+    s.u8_cases_hi = ((verified >> 8u16) & 255u16) =>! uint8;
+    s.u8_cases_lo = (verified & 255u16) =>! uint8;
+    s.last_res16 = p260;
+    s.ready_magic = 165u8;
+    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BGON);
+    pass NIL;
+};
+
+pub func:on_update = NIL(IselState->:_~s) never fails { pass NIL; };
+pub func:on_vblank = NIL(VBlankToken->:_~vbl, IselState->:_~s) never fails { pass NIL; };
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

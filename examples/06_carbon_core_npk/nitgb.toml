@@ -1,0 +1,14 @@
+# Rung 6 Flagship Trophy Cartridge: CARBON CORE — NITPICK EDITION
+# Made with Gemini 4 Carbon
+[cartridge]
+title = "CARBON CORE NPK"
+entry = "main.npk"
+cartridge = "mbc5"
+rom_banks = 4
+tiny = false
+strict_wcet = true
+fn_init = "on_init"
+fn_update = "on_update"
+fn_vblank = "on_vblank"
+fn_stat = "on_stat"
+fn_timer = "on_timer"

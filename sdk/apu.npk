@@ -1,0 +1,84 @@
+// apu.npk — 4-Channel DMG APU Driver, `Ch3WaveLock` & Zero-Hang Silence (Track B, WP-08)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+// Prevents Wave RAM active-DAC corruption and CARBON CORE Bug #4 hung CH3 bass notes.
+
+mod:apu;
+
+use "./hw.npk".*;
+
+pub Rules<int32>:r_wave_idx = { $ >= 0i32, $ < 16i32 };
+
+// Unforgeable `hidden`-field token guaranteeing `rNR30 = $00` (CH3 DAC disabled)
+// before any byte of `$FF30..$FF3F` Wave Pattern RAM is written!
+pub struct:Ch3WaveLock = {
+    hidden bool:dac_off;
+};
+
+pub func:apu_init = NIL() never fails {
+    drop nitgb_hw_mmio_write(R_NR52, 128u8); // Master APU ON
+    drop nitgb_hw_mmio_write(R_NR50, 119u8); // $77 Max L/R volume
+    drop nitgb_hw_mmio_write(R_NR51, 255u8); // $FF All 4 channels L+R
+    drop nitgb_hw_mmio_write(R_NR30, 0u8);   // CH3 DAC explicitly off until loaded
+    pass NIL;
+};
+
+// Silences all 4 channels AND explicitly clears `rNR30 = $00` (CARBON CORE Bug #4 fix!).
+pub func:audio_silence_all = NIL() never fails {
+    drop nitgb_hw_mmio_write(R_NR12, 0u8);
+    drop nitgb_hw_mmio_write(R_NR14, 128u8);
+    drop nitgb_hw_mmio_write(R_NR22, 0u8);
+    drop nitgb_hw_mmio_write(R_NR24, 128u8);
+    drop nitgb_hw_mmio_write(R_NR30, 0u8);   // Crucial: CH3 has no volume envelope!
+    drop nitgb_hw_mmio_write(R_NR32, 0u8);
+    drop nitgb_hw_mmio_write(R_NR42, 0u8);
+    drop nitgb_hw_mmio_write(R_NR44, 128u8);
+    pass NIL;
+};
+
+pub func:apu_lock_wave_ram = Ch3WaveLock() never fails {
+    drop nitgb_hw_mmio_write(R_NR30, 0u8);
+    pass Ch3WaveLock{ dac_off: true };
+};
+
+pub func:apu_put_wave_byte = NIL(Ch3WaveLock->:_~lock, limit<r_wave_idx> int32:idx, uint8:packed_pair) never fails {
+    drop nitgb_hw_mmio_write(R_WAVE_RAM +% (idx =>! uint16), packed_pair);
+    pass NIL;
+};
+
+pub func:apu_unlock_wave_ram = NIL(move Ch3WaveLock:_~lock) never fails {
+    drop nitgb_hw_mmio_write(R_NR30, 128u8);
+    pass NIL;
+};
+
+pub func:apu_trigger_ch1 = NIL(uint8:sweep, uint8:duty_len, uint8:env, uint16:period) never fails {
+    drop nitgb_hw_mmio_write(R_NR10, sweep);
+    drop nitgb_hw_mmio_write(R_NR11, duty_len);
+    drop nitgb_hw_mmio_write(R_NR12, env);
+    drop nitgb_hw_mmio_write(R_NR13, (period & 255u16) =>! uint8);
+    drop nitgb_hw_mmio_write(R_NR14, 128u8 | (((period >> 8u16) & 7u16) =>! uint8));
+    pass NIL;
+};
+
+pub func:apu_trigger_ch2 = NIL(uint8:duty_len, uint8:env, uint16:period) never fails {
+    drop nitgb_hw_mmio_write(R_NR21, duty_len);
+    drop nitgb_hw_mmio_write(R_NR22, env);
+    drop nitgb_hw_mmio_write(R_NR23, (period & 255u16) =>! uint8);
+    drop nitgb_hw_mmio_write(R_NR24, 128u8 | (((period >> 8u16) & 7u16) =>! uint8));
+    pass NIL;
+};
+
+pub func:apu_trigger_ch3 = NIL(uint8:level_code, uint16:period) never fails {
+    drop nitgb_hw_mmio_write(R_NR30, 128u8);
+    drop nitgb_hw_mmio_write(R_NR32, (level_code & 3u8) << 5u8);
+    drop nitgb_hw_mmio_write(R_NR33, (period & 255u16) =>! uint8);
+    drop nitgb_hw_mmio_write(R_NR34, 128u8 | (((period >> 8u16) & 7u16) =>! uint8));
+    pass NIL;
+};
+
+pub func:apu_trigger_ch4 = NIL(uint8:env, uint8:poly) never fails {
+    drop nitgb_hw_mmio_write(R_NR41, 0u8);
+    drop nitgb_hw_mmio_write(R_NR42, env);
+    drop nitgb_hw_mmio_write(R_NR43, poly);
+    drop nitgb_hw_mmio_write(R_NR44, 128u8);
+    pass NIL;
+};

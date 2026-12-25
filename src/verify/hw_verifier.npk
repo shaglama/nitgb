@@ -1,0 +1,174 @@
+// hw_verifier.npk — Unified `nitgb-verify` Orchestrator (`NITGB-VERIFY-001`..`007` + JSON Reports) (Track F, WP-35..38)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:hw_verifier;
+
+use "../core/intern.npk".*;
+use "../core/manifest.npk".*;
+use "../core/span_fmt.npk".*;
+use "../core/json_report.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "../codegen/asm_emitter.npk".*;
+use "./isr_clobber.npk".*;
+use "./wcet_cfg.npk".*;
+use "./rom0_guard.npk".*;
+use "./sym_audit.npk".*;
+
+pub struct:HwVerifyReport = {
+    bool:ok;
+    List<CompilerDiag>:diags;
+    List<SourceMapRow>:source_map;
+    string:wcet_json;
+    string:isr_json;
+    string:frame_json;
+    string:smap_json;
+    string:diag_json;
+};
+
+func:append_diags = NIL(List<CompilerDiag>->:dst, List<CompilerDiag>:src) never fails {
+    int64:i = 0i64;
+    while (i < src.count) decreases (src.count - i) {
+        drop list_push(dst, CompilerDiag{
+            code: src[i].code,
+            is_error: src[i].is_error,
+            file_path: string_concat(src[i].file_path, ""),
+            line: src[i].line,
+            col: src[i].col,
+            asm_line: src[i].asm_line,
+            message: string_concat(src[i].message, "")
+        });
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Verifies from the static frame allocator's output that:
+//   1. Both HRAM (`<= 113` B) and WRAM0 (`<= 8192` B) allocations fit within hardware bounds.
+//   2. No two functions assigned to different preemption roots share a function symbol or any non-folded frame slot symbol.
+//   3. Within the same preemption root, no two functions at different DAG depths (simultaneously active on a call chain)
+//      share any non-folded frame slot symbol (only same-depth siblings may overlay via `UNION`).
+pub func:verify_frame_preemption_disjoint = bool(FramePlan:fp) never fails {
+    if ((!fp.fits_hram) || (!fp.fits_wram)) {
+        pass false;
+    }
+    int64:i = 0i64;
+    while (i < fp.fn_frames.count) decreases (fp.fn_frames.count - i) {
+        int64:j = i + 1i64;
+        while (j < fp.fn_frames.count) decreases (fp.fn_frames.count - j) {
+            bool:diff_root  = (fp.fn_frames[i].root != fp.fn_frames[j].root);
+            bool:diff_depth = (fp.fn_frames[i].dag_depth != fp.fn_frames[j].dag_depth);
+            if (diff_root && (fp.fn_frames[i].slots.count > 0i64) && (fp.fn_frames[j].slots.count > 0i64)) {
+                if (string_equals(fp.fn_frames[i].asm_fn_sym, fp.fn_frames[j].asm_fn_sym)) {
+                    pass false;
+                }
+            }
+            if (diff_root || diff_depth) {
+                int64:si = 0i64;
+                while (si < fp.fn_frames[i].slots.count) decreases (fp.fn_frames[i].slots.count - si) {
+                    if (!fp.fn_frames[i].slots[si].is_folded_state) {
+                        int64:sj = 0i64;
+                        while (sj < fp.fn_frames[j].slots.count) decreases (fp.fn_frames[j].slots.count - sj) {
+                            if (!fp.fn_frames[j].slots[sj].is_folded_state) {
+                                if (string_equals(fp.fn_frames[i].slots[si].asm_sym, fp.fn_frames[j].slots[sj].asm_sym)) {
+                                    pass false;
+                                }
+                            }
+                            sj = sj + 1i64;
+                        }
+                    }
+                    si = si + 1i64;
+                }
+            }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+pub func:run_hw_verifier = HwVerifyReport(
+    EmittedProgram:ep,
+    CartManifest:cm,
+    FramePlan:fp,
+    List<CompilerDiag>:prior_diags,
+    string:origin_npk,
+    string:asm_out_path
+) never fails {
+    List<CompilerDiag>:all_diags = raw list_init::<CompilerDiag>(16i64);
+    drop append_diags(@all_diags, prior_diags);
+    drop append_diags(@all_diags, fp.diags);
+    drop append_diags(@all_diags, ep.diags);
+
+    bool:preempt_ok = raw verify_frame_preemption_disjoint(fp);
+    if (!preempt_ok) {
+        drop list_push(@all_diags, raw make_diag(
+            1007i32, true, origin_npk, 1i32, 1i32, 0i32,
+            "NITGB-VERIFY-007: Static frame map exceeds HRAM/WRAM0 bounds or violates cross-root / call-chain preemption disjointness"
+        ));
+    }
+
+    IsrClobberResult:ic = raw verify_all_isrs_clobber(ep.isr_wrappers);
+    drop append_diags(@all_diags, ic.diags);
+
+    WcetVerifyResult:wc = raw verify_all_wcet(ep.sm83_fns, ep.isr_wrappers, cm.strict_wcet);
+    drop append_diags(@all_diags, wc.diags);
+
+    List<CompilerDiag>:rg = raw verify_rom0_logo_and_banking(ep.asm_text, cm, fp, ep.sm83_fns, origin_npk);
+    drop append_diags(@all_diags, rg);
+
+    List<CompilerDiag>:sa = raw audit_emitted_asm_syntax(ep.asm_text, origin_npk);
+    drop append_diags(@all_diags, sa);
+
+    bool:has_err = false;
+    int64:di = 0i64;
+    while (di < all_diags.count) decreases (all_diags.count - di) {
+        if (all_diags[di].is_error) { has_err = true; }
+        di = di + 1i64;
+    }
+
+    bool:wc_ok = wc.all_passed;
+    bool:ic_ok = ic.all_passed;
+    List<WcetRow>:wrows = move(wc.rows);
+    List<IsrAuditRow>:irows = move(ic.rows);
+    List<RootFrameRow>:frows = raw list_init::<RootFrameRow>(fp.root_rows.count + 1i64);
+    int64:fri = 0i64;
+    while (fri < fp.root_rows.count) decreases (fp.root_rows.count - fri) {
+        drop list_push(@frows, RootFrameRow{
+            root: fp.root_rows[fri].root,
+            hram_bytes: fp.root_rows[fri].hram_bytes,
+            wram0_peak_overlay_bytes: fp.root_rows[fri].wram0_peak_overlay_bytes,
+            max_union_depth: fp.root_rows[fri].max_union_depth,
+            function_count: fp.root_rows[fri].function_count
+        });
+        fri = fri + 1i64;
+    }
+    List<SourceMapRow>:srows = raw list_init::<SourceMapRow>(ep.source_map.count + 1i64);
+    int64:smi = 0i64;
+    while (smi < ep.source_map.count) decreases (ep.source_map.count - smi) {
+        drop list_push(@srows, SourceMapRow{
+            asm_line: ep.source_map[smi].asm_line,
+            section_name: string_concat(ep.source_map[smi].section_name, ""),
+            npk_file: string_concat(ep.source_map[smi].npk_file, ""),
+            npk_line: ep.source_map[smi].npk_line,
+            npk_col: ep.source_map[smi].npk_col
+        });
+        smi = smi + 1i64;
+    }
+
+    string:wj = raw render_wcet_report_json(@wrows, wc_ok);
+    string:ij = raw render_isr_audit_json(@irows, ic_ok);
+    string:fj = raw render_frame_map_json(fp.total_hram_bytes, fp.total_wram_frame_bytes, preempt_ok, @frows);
+    string:sj = raw render_source_map_json(asm_out_path, @srows);
+    string:dj = raw render_diag_report_json(@all_diags);
+
+    pass HwVerifyReport{
+        ok: (!has_err),
+        diags: move(all_diags),
+        source_map: move(srows),
+        wcet_json: move(wj),
+        isr_json: move(ij),
+        frame_json: move(fj),
+        smap_json: move(sj),
+        diag_json: move(dj)
+    };
+};

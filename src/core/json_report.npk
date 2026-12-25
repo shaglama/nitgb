@@ -1,0 +1,213 @@
+// json_report.npk — Deterministic JSON Wire Serializer Conforming to `nitgb-contracts.schema.json` (Track A, WP-03)
+// Emits WcetReportV1, IsrClobberAuditV1, StaticFrameMapV1, SourceMapV1, DiagnosticReportV1, RomChecksumsV1.
+
+mod:json_report;
+
+use "./pool.npk".*;
+use "./span_fmt.npk".*;
+use "./mangle.npk".*;
+use "../contracts/sm83_ir.npk".*;
+
+pub struct:WcetRow = {
+    RootKind:root;
+    string:entry_symbol;
+    int32:wcet_tcycles;
+    int32:budget_tcycles;
+    bool:includes_oam_dma;
+    bool:passed;
+    string:critical_head;
+};
+
+pub struct:IsrAuditRow = {
+    RootKind:root;
+    string:vector_addr_hex;
+    string:entry_symbol;
+    int32:clobbered_mask;
+    int32:saved_mask;
+    int32:unsaved_mask;
+    int32:stack_delta_bytes;
+    bool:passed;
+};
+
+pub struct:RootFrameRow = {
+    RootKind:root;
+    int32:hram_bytes;
+    int32:wram0_peak_overlay_bytes;
+    int32:max_union_depth;
+    int32:function_count;
+};
+
+pub struct:SourceMapRow = {
+    int32:asm_line;
+    string:section_name;
+    string:npk_file;
+    int32:npk_line;
+    int32:npk_col;
+};
+
+func:bool_json = string(bool:b) never fails {
+    if (b) { pass "true"; }
+    pass "false";
+};
+
+pub func:render_wcet_report_json = string(List<WcetRow>->:rows, bool:all_passed) never fails {
+    StrBuf:sb = raw strbuf_new(32i64);
+    drop strbuf_line(@sb, "{\"schema_version\":\"1.0.0\",\"kind\":\"WcetReportV1\",\"payload\":{\"entries\":[");
+    int64:i = 0i64;
+    while (i < rows.count) decreases (rows.count - i) {
+        string:comma = "";
+        if ((i + 1i64) < rows.count) { comma = ","; }
+        string:ln = string_concat("  {\"root\":", raw json_escape(raw root_kind_name((<-rows)[i].root)));
+        ln = string_concat(ln, string_concat(",\"entry_symbol\":", raw json_escape((<-rows)[i].entry_symbol)));
+        ln = string_concat(ln, string_concat(",\"wcet_tcycles\":", int_to_string((<-rows)[i].wcet_tcycles => int64)));
+        ln = string_concat(ln, string_concat(",\"budget_tcycles\":", int_to_string((<-rows)[i].budget_tcycles => int64)));
+        ln = string_concat(ln, string_concat(",\"includes_oam_dma\":", raw bool_json((<-rows)[i].includes_oam_dma)));
+        ln = string_concat(ln, string_concat(",\"passed\":", raw bool_json((<-rows)[i].passed)));
+        ln = string_concat(ln, string_concat(",\"critical_path\":[", string_concat(raw json_escape((<-rows)[i].critical_head), "]}")));
+        drop strbuf_line(@sb, string_concat(ln, comma));
+        i = i + 1i64;
+    }
+    drop strbuf_line(@sb, string_concat("],\"all_passed\":", string_concat(raw bool_json(all_passed), "}}")));
+    pass (raw strbuf_finish(@sb));
+};
+
+pub func:render_isr_audit_json = string(List<IsrAuditRow>->:rows, bool:all_passed) never fails {
+    StrBuf:sb = raw strbuf_new(32i64);
+    drop strbuf_line(@sb, "{\"schema_version\":\"1.0.0\",\"kind\":\"IsrClobberAuditV1\",\"payload\":{\"isrs\":[");
+    int64:i = 0i64;
+    while (i < rows.count) decreases (rows.count - i) {
+        string:comma = "";
+        if ((i + 1i64) < rows.count) { comma = ","; }
+        string:ln = string_concat("  {\"root\":", raw json_escape(raw root_kind_name((<-rows)[i].root)));
+        ln = string_concat(ln, string_concat(",\"vector_addr_hex\":", raw json_escape((<-rows)[i].vector_addr_hex)));
+        ln = string_concat(ln, string_concat(",\"entry_symbol\":", raw json_escape((<-rows)[i].entry_symbol)));
+        ln = string_concat(ln, string_concat(",\"clobbered_mask\":", int_to_string((<-rows)[i].clobbered_mask => int64)));
+        ln = string_concat(ln, string_concat(",\"saved_mask\":", int_to_string((<-rows)[i].saved_mask => int64)));
+        ln = string_concat(ln, string_concat(",\"unsaved_mask\":", int_to_string((<-rows)[i].unsaved_mask => int64)));
+        ln = string_concat(ln, string_concat(",\"stack_delta_bytes\":", int_to_string((<-rows)[i].stack_delta_bytes => int64)));
+        ln = string_concat(ln, string_concat(",\"passed\":", string_concat(raw bool_json((<-rows)[i].passed), "}")));
+        drop strbuf_line(@sb, string_concat(ln, comma));
+        i = i + 1i64;
+    }
+    drop strbuf_line(@sb, string_concat("],\"all_passed\":", string_concat(raw bool_json(all_passed), "}}")));
+    pass (raw strbuf_finish(@sb));
+};
+
+pub func:render_frame_map_json = string(
+    int32:total_hram,
+    int32:total_wram0,
+    bool:disjoint,
+    List<RootFrameRow>->:roots
+) never fails {
+    StrBuf:sb = raw strbuf_new(32i64);
+    string:hdr = "{\"schema_version\":\"1.0.0\",\"kind\":\"StaticFrameMapV1\",\"payload\":{";
+    hdr = string_concat(hdr, string_concat("\"total_hram_frame_bytes\":", int_to_string(total_hram => int64)));
+    hdr = string_concat(hdr, ",\"hram_budget_bytes\":113");
+    hdr = string_concat(hdr, string_concat(",\"total_wram0_bytes\":", int_to_string(total_wram0 => int64)));
+    hdr = string_concat(hdr, string_concat(",\"preemption_disjoint\":", string_concat(raw bool_json(disjoint), ",\"roots\":[")));
+    drop strbuf_line(@sb, hdr);
+    int64:i = 0i64;
+    while (i < roots.count) decreases (roots.count - i) {
+        string:comma = "";
+        if ((i + 1i64) < roots.count) { comma = ","; }
+        string:ln = string_concat("  {\"root\":", raw json_escape(raw root_kind_name((<-roots)[i].root)));
+        ln = string_concat(ln, string_concat(",\"hram_bytes\":", int_to_string((<-roots)[i].hram_bytes => int64)));
+        ln = string_concat(ln, string_concat(",\"wram0_peak_overlay_bytes\":", int_to_string((<-roots)[i].wram0_peak_overlay_bytes => int64)));
+        ln = string_concat(ln, string_concat(",\"max_union_depth\":", int_to_string((<-roots)[i].max_union_depth => int64)));
+        ln = string_concat(ln, string_concat(",\"function_count\":", string_concat(int_to_string((<-roots)[i].function_count => int64), "}")));
+        drop strbuf_line(@sb, string_concat(ln, comma));
+        i = i + 1i64;
+    }
+    drop strbuf_line(@sb, "]}}");
+    pass (raw strbuf_finish(@sb));
+};
+
+pub func:render_source_map_json = string(string:asm_file, List<SourceMapRow>->:rows) never fails {
+    StrBuf:sb = raw strbuf_new(rows.count + 8i64);
+    string:hdr = string_concat("{\"schema_version\":\"1.0.0\",\"kind\":\"SourceMapV1\",\"payload\":{\"asm_file\":", raw json_escape(asm_file));
+    drop strbuf_line(@sb, string_concat(hdr, ",\"entries\":["));
+    int64:i = 0i64;
+    while (i < rows.count) decreases (rows.count - i) {
+        string:comma = "";
+        if ((i + 1i64) < rows.count) { comma = ","; }
+        int32:ln_no = (<-rows)[i].npk_line;
+        if (ln_no < 1i32) { ln_no = 1i32; }
+        int32:cl_no = (<-rows)[i].npk_col;
+        if (cl_no < 1i32) { cl_no = 1i32; }
+        string:ln = string_concat("  {\"asm_line\":", int_to_string((<-rows)[i].asm_line => int64));
+        ln = string_concat(ln, string_concat(",\"section_name\":", raw json_escape((<-rows)[i].section_name)));
+        ln = string_concat(ln, string_concat(",\"npk_span\":{\"file\":", raw json_escape((<-rows)[i].npk_file)));
+        ln = string_concat(ln, string_concat(",\"line\":", int_to_string(ln_no => int64)));
+        ln = string_concat(ln, string_concat(",\"column\":", string_concat(int_to_string(cl_no => int64), "}}")));
+        drop strbuf_line(@sb, string_concat(ln, comma));
+        i = i + 1i64;
+    }
+    drop strbuf_line(@sb, "]}}");
+    pass (raw strbuf_finish(@sb));
+};
+
+pub func:render_diag_report_json = string(List<CompilerDiag>->:diags) never fails {
+    int32:errs = 0i32;
+    int32:warns = 0i32;
+    int64:i = 0i64;
+    while (i < diags.count) decreases (diags.count - i) {
+        if ((<-diags)[i].is_error) { errs = errs + 1i32; } else { warns = warns + 1i32; }
+        i = i + 1i64;
+    }
+    StrBuf:sb = raw strbuf_new(diags.count + 8i64);
+    string:hdr = "{\"schema_version\":\"1.0.0\",\"kind\":\"DiagnosticReportV1\",\"payload\":{";
+    hdr = string_concat(hdr, string_concat("\"error_count\":", int_to_string(errs => int64)));
+    hdr = string_concat(hdr, string_concat(",\"warning_count\":", int_to_string(warns => int64)));
+    drop strbuf_line(@sb, string_concat(hdr, ",\"diagnostics\":["));
+    i = 0i64;
+    while (i < diags.count) decreases (diags.count - i) {
+        string:comma = "";
+        if ((i + 1i64) < diags.count) { comma = ","; }
+        string:sev = "warning";
+        if ((<-diags)[i].is_error) { sev = "error"; }
+        int32:ln_no = (<-diags)[i].line;
+        if (ln_no < 1i32) { ln_no = 1i32; }
+        int32:cl_no = (<-diags)[i].col;
+        if (cl_no < 1i32) { cl_no = 1i32; }
+        string:ln = string_concat("  {\"code\":", int_to_string((<-diags)[i].code => int64));
+        ln = string_concat(ln, string_concat(",\"severity\":", raw json_escape(sev)));
+        ln = string_concat(ln, string_concat(",\"message\":", raw json_escape((<-diags)[i].message)));
+        ln = string_concat(ln, string_concat(",\"origin_span\":{\"file\":", raw json_escape((<-diags)[i].file_path)));
+        ln = string_concat(ln, string_concat(",\"line\":", int_to_string(ln_no => int64)));
+        ln = string_concat(ln, string_concat(",\"column\":", string_concat(int_to_string(cl_no => int64), "}")));
+        if ((<-diags)[i].asm_line >= 1i32) {
+            ln = string_concat(ln, string_concat(",\"asm_line\":", int_to_string((<-diags)[i].asm_line => int64)));
+        }
+        ln = string_concat(ln, "}");
+        drop strbuf_line(@sb, string_concat(ln, comma));
+        i = i + 1i64;
+    }
+    drop strbuf_line(@sb, "]}}");
+    pass (raw strbuf_finish(@sb));
+};
+
+pub func:render_rom_checksums_json = string(
+    string:rom_path,
+    int32:size_bytes,
+    int32:rom_banks,
+    int32:cart_type_byte,
+    bool:logo_zeroed_48b,
+    int32:hdr_chk,
+    int32:glob_chk,
+    string:sha256_hex,
+    string:assembler_tag
+) never fails {
+    StrBuf:sb = raw strbuf_new(16i64);
+    drop strbuf_line(@sb, "{\"schema_version\":\"1.0.0\",\"kind\":\"RomChecksumsV1\",\"payload\":{");
+    drop strbuf_line(@sb, string_concat("  \"rom_path\":", string_concat(raw json_escape(rom_path), ",")));
+    drop strbuf_line(@sb, string_concat("  \"size_bytes\":", string_concat(int_to_string(size_bytes => int64), ",")));
+    drop strbuf_line(@sb, string_concat("  \"rom_banks\":", string_concat(int_to_string(rom_banks => int64), ",")));
+    drop strbuf_line(@sb, string_concat("  \"cartridge_type_hex\":", string_concat(raw json_escape(raw hex_u8(cart_type_byte)), ",")));
+    drop strbuf_line(@sb, string_concat("  \"logo_zeroed_48b\":", string_concat(raw bool_json(logo_zeroed_48b), ",")));
+    drop strbuf_line(@sb, string_concat("  \"header_checksum_hex\":", string_concat(raw json_escape(raw hex_u8(hdr_chk)), ",")));
+    drop strbuf_line(@sb, string_concat("  \"global_checksum_hex\":", string_concat(raw json_escape(raw hex_u16(glob_chk)), ",")));
+    drop strbuf_line(@sb, string_concat("  \"sha256\":", string_concat(raw json_escape(sha256_hex), ",")));
+    drop strbuf_line(@sb, string_concat("  \"assembler\":", raw json_escape(assembler_tag)));
+    drop strbuf_line(@sb, "}}");
+    pass (raw strbuf_finish(@sb));
+};

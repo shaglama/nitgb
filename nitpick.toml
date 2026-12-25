@@ -1,0 +1,15 @@
+# nitpick.toml — Root Nitpick Project Manifest for `nitgb` (`nitdmg-sdk`)
+# Made with Gemini 4 Carbon
+
+[project]
+name        = "nitgb"
+version     = "1.0.0"
+description = "Pure-Nitpick DMG Game Boy SDK (libnitgb), Hardware Verifier (nitgb-verify), LLVM 20.1.8 -> Sharp SM83 Compiler (nitgb-core), and nitsm83 Driver (nitgb)"
+authors     = ["shaglama", "Gemini 4 Carbon"]
+target      = "executable"
+
+[build]
+entry       = "driver/nitgb.npk"
+output      = "build/nitgb"
+opt-level   = 2
+extra-picky = "no-wildx"

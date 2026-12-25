@@ -1,0 +1,117 @@
+// main.npk — Rung 4 Trophy Cartridge: `04_chiptune_apu`
+// Demonstrates 4-channel DMG APU sequencing, `Ch3WaveLock` safe `$FF30..$FF3F` Wave RAM loading,
+// `$0050` Timer ISR (`NITGB-VERIFY-001` AF+HL safe!), and `audio_silence_all()` clearing `rNR30 = 0`.
+// Made with Gemini 4 Carbon
+
+mod:main;
+
+use "../../sdk/lib.npk".*;
+
+
+fixed uint8[16]:K_SYNTH_WAVE = [
+    18u8, 52u8, 86u8, 120u8, 154u8, 188u8, 222u8, 255u8,
+    240u8, 208u8, 176u8, 144u8, 112u8, 80u8, 48u8, 16u8
+];
+
+fixed uint16[8]:K_ARP_NOTES = [
+    1046u16, 1297u16, 1379u16, 1546u16,
+    1379u16, 1297u16, 1546u16, 1714u16
+];
+
+fixed uint8[16]:K_APU_BANNER = [52u8,67u8,72u8,32u8,65u8,80u8,85u8,32u8,83u8,89u8,78u8,84u8,72u8,32u8,79u8,75u8];
+
+pub struct:GameState = {
+    uint8:timer_ticks;
+    JoyState:joy;
+    uint8:step_div;
+    uint8:note_idx;
+    uint8:muted;
+};
+
+pub func:on_init = NIL(LcdOffToken->:lcd, GameState->:s) never fails {
+    assert_static(comptime(ui_fits_20(2i32, 16i32)) == true); // "4CH APU SYNTH OK"
+    drop font_upload_64_lcdoff(lcd, VRAM_TILES_8000);
+    int32:c = 0i32;
+    while (c < 16i32) decreases (16i32 - c) {
+        drop ppu_bg_put_lcdoff(lcd, 4i32, 2i32 + c, raw ascii_to_font_tile(K_APU_BANNER[c => int64], 0u8));
+        c = c + 1i32;
+    }
+
+    drop apu_init();
+    Ch3WaveLock:wlock = raw apu_lock_wave_ram();
+    int32:wi = 0i32;
+    while (wi < 16i32) decreases (16i32 - wi) {
+        drop apu_put_wave_byte(@wlock, wi, K_SYNTH_WAVE[wi => int64]);
+        wi = wi + 1i32;
+    }
+    drop apu_unlock_wave_ram(move(wlock));
+
+    s.timer_ticks = 0u8;
+    drop joy_reset(@(s.joy));
+    s.step_div = 0u8;
+    s.note_idx = 0u8;
+    s.muted = 0u8;
+
+    drop timer_configure(TacClock.Hz4096, 192u8);
+    drop oam_clear_all();
+    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BG8000 | LCDCF_OBJON | LCDCF_BGON);
+    pass NIL;
+};
+
+pub func:on_update = NIL(GameState->:s) never fails {
+    uint8:held = raw joy_poll_hw();
+    drop joy_update(@(s.joy), held);
+
+    // Pressing `B` toggles mute via `audio_silence_all()` (verifies `rNR30 == $00`!)
+    if ((s.joy.pressed & PADF_B) != 0u8) {
+        if (s.muted == 0u8) {
+            s.muted = 1u8;
+            drop audio_silence_all();
+        } else {
+            s.muted = 0u8;
+        }
+    }
+
+    if (s.muted == 0u8) {
+        s.step_div = s.step_div +% 1u8;
+        if (s.step_div >= 8u8) {
+            s.step_div = 0u8;
+            uint8:ni = s.note_idx & 7u8;
+            uint16:per = K_ARP_NOTES[ni => int64];
+            drop apu_trigger_ch1(0u8, 128u8, 163u8, per);
+            drop apu_trigger_ch2(64u8, 115u8, per -% 128u16);
+            drop apu_trigger_ch3(1u8, per);
+            if ((ni & 1u8) == 0u8) {
+                drop apu_trigger_ch4(145u8, 51u8);
+            }
+            s.note_idx = (ni + 1u8) & 7u8;
+        }
+    }
+    pass NIL;
+};
+
+pub func:on_vblank = NIL(VBlankToken->:vbl, GameState->:_~s) never fails {
+    drop oam_flush_dma(vbl);
+    pass NIL;
+};
+
+// `$0050` Timer ISR: increments `s.timer_ticks` with automatic `push af` + `pop af` preservation!
+pub func:on_timer = NIL(GameState->:s) never fails {
+    s.timer_ticks = s.timer_ticks +% 1u8;
+    pass NIL;
+};
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds) { exit 84i32; }, (IntOverflow) { exit 83i32; },
+        (DivByZero) { exit 86i32; }, (DivOverflow) { exit 87i32; },
+        (ShiftRange) { exit 85i32; }, (LimitViolated) { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; }, (HeapOom) { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; }, (StackExhausted) { exit 97i32; },
+        (MachineFault) { exit 98i32; }, (Unreachable) { exit 95i32; },
+        (WildLeak) { exit 96i32; }, (DriverLeak) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,49 @@
+// handles.npk — Frozen Phase-0 Strongly-Typed Handle & Source-Location Contracts
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+
+mod:handles;
+
+pub Rules<int32>:r_nonneg_id = { $ >= 0i32 };
+pub Rules<int32>:r_rom_bank  = { $ >= 0i32, $ <= 511i32 };
+pub Rules<int32>:r_line_no   = { $ >= 0i32, $ <= 1048575i32 };
+pub Rules<int32>:r_col_no    = { $ >= 0i32, $ <= 65535i32 };
+
+pub struct:SymId = {
+    limit<r_nonneg_id> int32:raw_id;
+};
+
+pub struct:BlockId = {
+    limit<r_nonneg_id> int32:raw_id;
+};
+
+pub struct:SectionId = {
+    limit<r_nonneg_id> int32:raw_id;
+};
+
+pub struct:VRegId = {
+    limit<r_nonneg_id> int32:raw_id;
+};
+
+pub struct:TileId = {
+    uint8:index;
+};
+
+pub struct:BankId = {
+    limit<r_rom_bank> int32:bank;
+};
+
+// Maps every emitted nitsm83 `.asm` line back to `.npk` file ID, 1-based line, and 1-based byte column.
+pub struct:SourceLoc = {
+    limit<r_nonneg_id> int32:file_id;
+    limit<r_line_no> int32:line;
+    limit<r_col_no> int32:col;
+};
+
+pub func:make_loc = SourceLoc(
+    limit<r_nonneg_id> int32:fid,
+    limit<r_line_no> int32:ln,
+    limit<r_col_no> int32:cl
+) never fails {
+    pass SourceLoc{ file_id: fid, line: ln, col: cl };
+};

@@ -1,0 +1,148 @@
+// mangle.npk — Collision-Free Injective Nitpick/LLVM -> `nitsm83` Symbol Mangler & Reserved-Word Shield (Track A, WP-04)
+// Enforces `nitsm83` & RGBDS 1.0 identifier invariants:
+//   1. Mandatory namespace prefix (`f_`, `k_`, `v_`, `h_`, `.l_`) prevents collisions with all ~150 case-insensitive reserved words.
+//   2. Zero interior dots (at most 1 leading dot on `.l_*` local basic-block labels).
+//   3. Prefix-free injective encoding after leading `@`/`%` sigil and quote stripping (`npk.` is preserved so `@npk.foo` != `@foo`):
+//      `[A-Za-z0-9]` -> literal, `_` -> `_u`, `.` -> `__`, `-` -> `_m`, `$` -> `_d`, empty -> `_e`, other byte -> `_xHH`.
+//   4. Function-scoped static frame slots join `(fn_sym, local_sym)` via `_L` (`v_<fn>_L<local>`, `h_<fn>_L<local>`).
+//      Because `sanitize_ident_body` only ever emits an EVEN number (`2k`) of underscores before `'L'`, the odd (`2k + 1`)
+//      underscore run before `'L'` never occurs in any global `v_<global>` and uniquely splits `(fn_sym, local_sym)`.
+
+mod:mangle;
+
+use "./intern.npk".*;
+use "../contracts/diag_catalog.npk".*;
+
+pub func:hex_nibble = string(uint8:nib) never fails {
+    uint8:v = nib & 15u8;
+    if (v == 0u8)  { pass "0"; }
+    if (v == 1u8)  { pass "1"; }
+    if (v == 2u8)  { pass "2"; }
+    if (v == 3u8)  { pass "3"; }
+    if (v == 4u8)  { pass "4"; }
+    if (v == 5u8)  { pass "5"; }
+    if (v == 6u8)  { pass "6"; }
+    if (v == 7u8)  { pass "7"; }
+    if (v == 8u8)  { pass "8"; }
+    if (v == 9u8)  { pass "9"; }
+    if (v == 10u8) { pass "A"; }
+    if (v == 11u8) { pass "B"; }
+    if (v == 12u8) { pass "C"; }
+    if (v == 13u8) { pass "D"; }
+    if (v == 14u8) { pass "E"; }
+    pass "F";
+};
+
+pub func:hex_byte = string(uint8:b) never fails {
+    pass string_concat(raw hex_nibble(b >> 4u8), raw hex_nibble(b & 15u8));
+};
+
+pub func:hex_u16 = string(int32:val) never fails {
+    int32:u = val & 65535i32;
+    uint8:hi = ((u >> 8i32) & 255i32) =>! uint8;
+    uint8:lo = (u & 255i32) =>! uint8;
+    pass string_concat("$", string_concat(raw hex_byte(hi), raw hex_byte(lo)));
+};
+
+pub func:hex_u8 = string(int32:val) never fails {
+    uint8:lo = (val & 255i32) =>! uint8;
+    pass string_concat("$", raw hex_byte(lo));
+};
+
+func:strip_llvm_sigil_and_quotes = string(string:raw_sym) never fails {
+    string:s = raw trim_ascii(raw_sym);
+    fixed uint8[]:b = string_bytes(s);
+    if (b.len == 0i64) { pass ""; }
+    int64:lo = 0i64;
+    int64:hi = b.len;
+    if ((b[0i64] == 64u8) || (b[0i64] == 37u8)) { // '@' or '%'
+        lo = 1i64;
+    }
+    if (((lo + 1i64) < hi) && (b[lo] == 34u8) && (b[hi - 1i64] == 34u8)) { // '"'
+        lo = lo + 1i64;
+        hi = hi - 1i64;
+    }
+    pass (raw slice_safe(s, lo, hi));
+};
+
+func:sanitize_ident_body = string(string:raw_sym) never fails {
+    string:core = raw strip_llvm_sigil_and_quotes(raw_sym);
+    fixed uint8[]:b = string_bytes(core);
+    if (b.len == 0i64) { pass "_e"; }
+    string:out = "";
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        bool:alnum = ((c >= 97u8) && (c <= 122u8)) || ((c >= 65u8) && (c <= 90u8)) || ((c >= 48u8) && (c <= 57u8));
+        if (alnum) {
+            out = string_concat(out, raw slice_safe(core, i, i + 1i64));
+        } else {
+            if (c == 95u8) { // '_' -> '_u' (prefix-free escape; never collides with '.' -> '__')
+                out = string_concat(out, "_u");
+            } else {
+                if (c == 46u8) { // '.' -> '__' (zero dots in body)
+                    out = string_concat(out, "__");
+                } else {
+                    if (c == 45u8) { // '-' -> '_m'
+                        out = string_concat(out, "_m");
+                    } else {
+                        if (c == 36u8) { // '$' -> '_d'
+                            out = string_concat(out, "_d");
+                        } else {
+                            out = string_concat(out, string_concat("_x", raw hex_byte(c)));
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass out;
+};
+
+pub func:mangle_fn_sym = string(string:llvm_sym) never fails {
+    pass string_concat("f_", raw sanitize_ident_body(llvm_sym));
+};
+
+pub func:mangle_rom_const = string(string:llvm_sym) never fails {
+    pass string_concat("k_", raw sanitize_ident_body(llvm_sym));
+};
+
+pub func:mangle_wram_var = string(string:llvm_sym) never fails {
+    pass string_concat("v_", raw sanitize_ident_body(llvm_sym));
+};
+
+pub func:mangle_hram_var = string(string:llvm_sym) never fails {
+    pass string_concat("h_", raw sanitize_ident_body(llvm_sym));
+};
+
+pub func:mangle_fn_local_wram = string(string:fn_llvm_sym, string:local_ssa_sym) never fails {
+    pass string_concat("v_", string_concat(raw sanitize_ident_body(fn_llvm_sym), string_concat("_L", raw sanitize_ident_body(local_ssa_sym))));
+};
+
+pub func:mangle_fn_local_hram = string(string:fn_llvm_sym, string:local_ssa_sym) never fails {
+    pass string_concat("h_", string_concat(raw sanitize_ident_body(fn_llvm_sym), string_concat("_L", raw sanitize_ident_body(local_ssa_sym))));
+};
+
+pub func:mangle_bb_label = string(string:bb_name) never fails {
+    pass string_concat(".l_", raw sanitize_ident_body(bb_name));
+};
+
+pub func:mangle_equ_const = string(string:name) never fails {
+    pass string_concat("k_", raw sanitize_ident_body(name));
+};
+
+pub func:is_valid_nitsm83_symbol = bool(string:sym) never fails {
+    if (!(raw has_safe_nitsm83_prefix(sym))) { pass false; }
+    fixed uint8[]:b = string_bytes(sym);
+    int32:dots = 0i32;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 46u8) {
+            if (i != 0i64) { pass false; }
+            dots = dots + 1i32;
+        }
+        i = i + 1i64;
+    }
+    pass (dots <= 1i32);
+};

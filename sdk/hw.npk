@@ -1,0 +1,125 @@
+// hw.npk — DMG-01 / Sharp SM83 Hardware Register Map & Backend Intrinsic Hooks (Track B, WP-05)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+// Preserved in exact program order by the pinned SM83 `opt` pipeline and lowered inline by `nitgb-core`.
+// Hardware register and bit-flag constant naming (`LCDCF_*`, `IEF_*`, `PADF_*`, `OAMF_*`) follows the
+// gbdev community `hardware.inc` convention (CC0 / public domain).
+
+mod:hw;
+
+// Joypad, Serial, Divider, Timer & Interrupt Registers ($FF00..$FF0F, $FFFF)
+pub fixed uint16:R_P1   = 65280u16; // $FF00 Joypad matrix
+pub fixed uint16:R_SB   = 65281u16; // $FF01 Serial transfer data
+pub fixed uint16:R_SC   = 65282u16; // $FF02 Serial transfer control
+pub fixed uint16:R_DIV  = 65284u16; // $FF04 Divider register (16384 Hz)
+pub fixed uint16:R_TIMA = 65285u16; // $FF05 Timer counter
+pub fixed uint16:R_TMA  = 65286u16; // $FF06 Timer modulo
+pub fixed uint16:R_TAC  = 65287u16; // $FF07 Timer control
+pub fixed uint16:R_IF   = 65295u16; // $FF0F Interrupt flag
+pub fixed uint16:R_IE   = 65535u16; // $FFFF Interrupt enable
+
+// Audio Processing Unit (APU) Registers ($FF10..$FF3F)
+pub fixed uint16:R_NR10 = 65296u16; // $FF10 CH1 Sweep
+pub fixed uint16:R_NR11 = 65297u16; // $FF11 CH1 Length / Duty
+pub fixed uint16:R_NR12 = 65298u16; // $FF12 CH1 Volume Envelope
+pub fixed uint16:R_NR13 = 65299u16; // $FF13 CH1 Period Low
+pub fixed uint16:R_NR14 = 65300u16; // $FF14 CH1 Period High / Trigger
+pub fixed uint16:R_NR21 = 65302u16; // $FF16 CH2 Length / Duty
+pub fixed uint16:R_NR22 = 65303u16; // $FF17 CH2 Volume Envelope
+pub fixed uint16:R_NR23 = 65304u16; // $FF18 CH2 Period Low
+pub fixed uint16:R_NR24 = 65305u16; // $FF19 CH2 Period High / Trigger
+pub fixed uint16:R_NR30 = 65306u16; // $FF1A CH3 DAC Enable (Bit 7)
+pub fixed uint16:R_NR31 = 65307u16; // $FF1B CH3 Length
+pub fixed uint16:R_NR32 = 65308u16; // $FF1C CH3 Output Level
+pub fixed uint16:R_NR33 = 65309u16; // $FF1D CH3 Period Low
+pub fixed uint16:R_NR34 = 65310u16; // $FF1E CH3 Period High / Trigger
+pub fixed uint16:R_NR41 = 65312u16; // $FF20 CH4 Length
+pub fixed uint16:R_NR42 = 65313u16; // $FF21 CH4 Volume Envelope
+pub fixed uint16:R_NR43 = 65314u16; // $FF22 CH4 Polynomial Counter (LFSR)
+pub fixed uint16:R_NR44 = 65315u16; // $FF23 CH4 Trigger
+pub fixed uint16:R_NR50 = 65316u16; // $FF24 Master Volume
+pub fixed uint16:R_NR51 = 65317u16; // $FF25 Sound Panning
+pub fixed uint16:R_NR52 = 65318u16; // $FF26 Audio Master On/Off
+pub fixed uint16:R_WAVE_RAM = 65328u16; // $FF30..$FF3F 16-byte CH3 Wave Pattern RAM
+
+// Picture Processing Unit (PPU) & DMA Registers ($FF40..$FF4B)
+pub fixed uint16:R_LCDC = 65344u16; // $FF40 LCD Control
+pub fixed uint16:R_STAT = 65345u16; // $FF41 LCD Status
+pub fixed uint16:R_SCY  = 65346u16; // $FF42 Background Scroll Y
+pub fixed uint16:R_SCX  = 65347u16; // $FF43 Background Scroll X
+pub fixed uint16:R_LY   = 65348u16; // $FF44 Current Scanline (0..153)
+pub fixed uint16:R_LYC  = 65349u16; // $FF45 Scanline Compare
+pub fixed uint16:R_DMA  = 65350u16; // $FF46 OAM DMA Start
+pub fixed uint16:R_BGP  = 65351u16; // $FF47 BG/Window Palette
+pub fixed uint16:R_OBP0 = 65352u16; // $FF48 Sprite Palette 0
+pub fixed uint16:R_OBP1 = 65353u16; // $FF49 Sprite Palette 1
+pub fixed uint16:R_WY   = 65354u16; // $FF4A Window Y
+pub fixed uint16:R_WX   = 65355u16; // $FF4B Window X (+7)
+
+// VRAM & Tilemap Base Addresses
+pub fixed uint16:VRAM_TILES_8000 = 32768u16; // $8000
+pub fixed uint16:VRAM_TILES_8800 = 34816u16; // $8800
+pub fixed uint16:VRAM_TILES_9000 = 36864u16; // $9000
+pub fixed uint16:VRAM_BGMAP_9800 = 38912u16; // $9800 (32x32)
+pub fixed uint16:VRAM_WINMAP_9C00 = 39936u16; // $9C00 (32x32)
+
+// LCDC & Interrupt Bit Flags
+pub fixed uint8:LCDCF_ON       = 128u8;
+pub fixed uint8:LCDCF_WIN9C00  = 64u8;
+pub fixed uint8:LCDCF_WINON    = 32u8;
+pub fixed uint8:LCDCF_BG8000   = 16u8;
+pub fixed uint8:LCDCF_BG9800   = 0u8;
+pub fixed uint8:LCDCF_OBJ16    = 4u8;
+pub fixed uint8:LCDCF_OBJON    = 2u8;
+pub fixed uint8:LCDCF_BGON     = 1u8;
+
+pub fixed uint8:IEF_VBLANK = 1u8;
+pub fixed uint8:IEF_STAT   = 2u8;
+pub fixed uint8:IEF_TIMER  = 4u8;
+pub fixed uint8:IEF_SERIAL = 8u8;
+pub fixed uint8:IEF_JOYPAD = 16u8;
+
+// Canonical DMG Palettes (CARBON CORE v1.1 defaults)
+pub fixed uint8:PAL_DEFAULT_BGP  = 228u8; // $E4 (3, 2, 1, 0)
+pub fixed uint8:PAL_DEFAULT_OBP0 = 224u8; // $E0 (3, 2, 0, transparent)
+pub fixed uint8:PAL_DEFAULT_OBP1 = 192u8; // $C0 (3, 0, 0, transparent)
+
+// Hardware Intrinsic Hooks (recognized by `nitgb-core` -> inline SM83 opcodes)
+pub func:nitgb_hw_mmio_write = NIL(uint16:_~reg, uint8:_~val) never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_mmio_read = uint8(uint16:_~reg) never fails {
+    pass 255u8;
+};
+
+pub func:nitgb_hw_vram_write = NIL(uint16:_~addr, uint8:_~val) never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_vram_read = uint8(uint16:_~addr) never fails {
+    pass 0u8;
+};
+
+pub func:nitgb_hw_oam_set = NIL(uint8:_~slot, uint8:_~y, uint8:_~x, uint8:_~tile, uint8:_~attr) never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_oam_dma = NIL() never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_wait_hblank = NIL() never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_halt = NIL() never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_ei = NIL() never fails {
+    pass NIL;
+};
+
+pub func:nitgb_hw_di = NIL() never fails {
+    pass NIL;
+};

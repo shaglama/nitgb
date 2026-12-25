@@ -1,0 +1,403 @@
+// nitgb_seed.npk — Phase-0 Runnable Contract Verification & SM83 Cartridge Emitter Seed
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+//
+// Runs 18 deterministic self-tests over all 5 frozen Phase-0 contract modules
+// (`handles`, `dmg_hw`, `sm83_ir`, `abi_nitgb`, `diag_catalog`), verifies
+// `comptime` 2bpp DMG tile encoding and `assert_static` 20-column screen checks,
+// and emits a complete, bootable dual-assembler (`nitsm83` + `RGBDS 1.0.4`) SM83 / DMG
+// cartridge assembly source to stdout (assembled into a 32 KiB `.gb` ROM and
+// booted headlessly in PyBoy by `verify_seed.sh`).
+
+mod:nitgb_seed;
+
+use "./contracts/handles.npk".*;
+use "./contracts/dmg_hw.npk".*;
+use "./contracts/sm83_ir.npk".*;
+use "./contracts/abi_nitgb.npk".*;
+use "./contracts/diag_catalog.npk".*;
+
+// Compile-time 2bpp Carbon-6 Diamond Core Sprite Tile (8x8, encoded in pure Nitpick!)
+// Shade map: 0=transparent, 1=highlight, 2=mid, 3=dark outline
+//   Row 0: ...33... -> 0b00_00_00_11_11_00_00_00 = 960
+//   Row 1: ..3113.. -> 0b00_00_11_01_01_11_00_00 = 3440
+//   Row 2: .312213. -> 0b00_11_01_10_10_01_11_00 = 13980
+//   Row 3: 31233213 -> 0b11_01_10_11_11_10_01_11 = 56295
+fixed int64[8]:SEED_CORE_HALF_TILE = [
+    comptime(row_lo_i64(960i64)),   comptime(row_hi_i64(960i64)),
+    comptime(row_lo_i64(3440i64)),  comptime(row_hi_i64(3440i64)),
+    comptime(row_lo_i64(13980i64)), comptime(row_hi_i64(13980i64)),
+    comptime(row_lo_i64(56295i64)), comptime(row_hi_i64(56295i64))
+];
+
+fixed uint8[16]:SEED_WAVE_PATCH = [
+    19u8, 87u8, 155u8, 223u8, 253u8, 185u8, 117u8, 49u8,
+    2u8,  70u8, 138u8, 206u8, 202u8, 134u8, 66u8,  16u8
+];
+
+func:run_contract_selftests = int32() never fails {
+    // Compile-time static checks (folded by `npkc` frontend)
+    assert_static(comptime(ui_fits_20(1i32, 19i32)) == true);   // 20-col PAD row (cols 1..19) fits!
+    assert_static(comptime(ui_fits_20(6i32, 15i32)) == false);  // Col 6 + 15 = 21 -> rejected!
+    assert_static(comptime(row_lo_i64(65535i64)) == 255i64);
+    assert_static(comptime(row_hi_i64(65535i64)) == 255i64);
+
+    // 1. SourceLoc contract
+    SourceLoc:loc = raw make_loc(1i32, 42i32, 8i32);
+    if ((loc.line != 42i32) || (loc.col != 8i32)) { pass 1i32; }
+
+    // 2. Host simulator + VBlankToken capability budget check
+    DmgSimState:sim = raw sim_new();
+    VBlankToken:vbl = raw begin_vblank_scope();
+    bool:dma_ok = raw oam_dma_flush($$m vbl, $$m sim);
+    bool:hud_ok = raw ppu_write_hud_span($$m vbl, $$m sim, 0i32, 0i32, 20i32);
+    int32:rem = raw vblank_tcycles_remaining($$m vbl);
+    // 4560 - 648 - (16 + 320) = 3576 T-cycles left
+    if ((!dma_ok) || (!hud_ok) || (rem != 3576i32) || (!sim.budget_ok)) { pass 2i32; }
+
+    // 3. Safe CH3 Wave RAM load & audio_silence_all (`rNR30 == 0` guarantee!)
+    drop apu_load_wave_safe($$m sim, SEED_WAVE_PATCH);
+    if ((sim.wave_ram[0i64] != 19u8) || (sim.nr30 != 128u8)) { pass 3i32; }
+    drop audio_silence_all($$m sim);
+    if ((sim.nr30 != 0u8) || (sim.nr12 != 0u8) || (sim.nr22 != 0u8)) { pass 4i32; }
+
+    // 4. Palette restoration guard (`rOBP0 == $E0`)
+    sim.obp0 = 208u8; // $D0
+    drop ppu_restore_sprite_palettes($$m sim);
+    if ((sim.obp0 != 224u8) || (sim.obp1 != 192u8)) { pass 5i32; }
+
+    // 5. ISR Flag-Preservation Audit: faulty TimerISR (`inc [hl]` without `push af`) MUST FAIL!
+    IsrVerification:bad_tim = raw verify_isr_contract(
+        RootKind.TimerRoot,
+        (CLOB_H | CLOB_L | CLOB_F),
+        PAIR_HL,
+        44i32,
+        false
+    );
+    if (bad_tim.regs_safe || (bad_tim.unsaved_mask != CLOB_F)) { pass 6i32; }
+
+    // 6. Fixed TimerISR (`push af` + `push hl` .. `pop hl` + `pop af`) MUST PASS!
+    IsrVerification:good_tim = raw verify_isr_contract(
+        RootKind.TimerRoot,
+        (CLOB_H | CLOB_L | CLOB_F),
+        (PAIR_AF | PAIR_HL),
+        68i32,
+        false
+    );
+    if ((!good_tim.regs_safe) || (!good_tim.wcet_safe)) { pass 7i32; }
+
+    // 7. VBlank WCET Budget Check (648 DMA + 1800 streaming = 2448 <= 4560 PASS; 4200 + 648 = 4848 FAIL)
+    IsrVerification:good_vbl = raw verify_isr_contract(
+        RootKind.VBlankRoot,
+        (PAIR_AF | PAIR_BC | PAIR_DE | PAIR_HL),
+        (PAIR_AF | PAIR_BC | PAIR_DE | PAIR_HL),
+        1800i32,
+        true
+    );
+    IsrVerification:over_vbl = raw verify_isr_contract(
+        RootKind.VBlankRoot,
+        PAIR_AF,
+        PAIR_AF,
+        4200i32,
+        true
+    );
+    if ((!good_vbl.wcet_safe) || over_vbl.wcet_safe) { pass 8i32; }
+
+    // 8. Branch relaxation `jr` range check ([-128, +127] from src + 2)
+    if (!(raw can_use_jr(100i32, 229i32))) { pass 9i32; }  // disp = +127 -> jr ok
+    if (raw can_use_jr(100i32, 230i32))    { pass 10i32; } // disp = +128 -> must promote to jp!
+
+    // 9. NitGbABI v1 register & trampoline checks
+    AbiLoc:p_state = raw classify_param(0i32, 2i32, true);
+    AbiLoc:p_u8    = raw classify_param(0i32, 1i32, false);
+    AbiLoc:p_u16   = raw classify_param(1i32, 2i32, false);
+    AbiLoc:r_stat  = raw classify_return(4i32, true);
+    if (p_state != AbiLoc.FoldedRootState) { pass 11i32; }
+    if ((p_u8 != AbiLoc.RegA) || (p_u16 != AbiLoc.RegBC) || (r_stat != AbiLoc.ElidedStatusZero)) {
+        pass 12i32;
+    }
+    if ((raw needs_bank_trampoline(true, 1i32, 2i32)) || !(raw needs_bank_trampoline(false, 1i32, 2i32))) {
+        pass 13i32;
+    }
+    if (!(raw hram_roots_fit(64i32, 24i32, 8i32, 8i32, 4i32))) { pass 14i32; }
+
+    // 10. `nitsm83` reserved-word prefix shield & `FILE:LINE:COLUMN: error:` diagnostic parser
+    if ((raw has_safe_nitsm83_prefix("hl")) || !(raw has_safe_nitsm83_prefix("f_tick_frame")) || !(raw has_safe_nitsm83_prefix(".l_bb0"))) {
+        pass 15i32;
+    }
+    ParsedAsmDiag:d = raw parse_nitsm83_diag_line("out/game.asm:142:9: error: jr target out of range");
+    if ((!d.matched) || (!d.is_error) || (d.asm_line != 142i32) || (d.asm_col != 9i32)) {
+        pass 16i32;
+    }
+    if ((SEED_CORE_HALF_TILE[0i64] =>! uint8) != 24u8) { pass 17i32; }
+
+    // 11. Unlocated `error: TEXT`, leading-space continuation, and summary lines return `matched: false`
+    // so `driver/diag_remap.npk` passes them through verbatim.
+    ParsedAsmDiag:d_cont = raw parse_nitsm83_diag_line("  142 |     jr .l_far");
+    ParsedAsmDiag:d_bare = raw parse_nitsm83_diag_line("error: section 'ROM_Big' does not fit in ROM0");
+    ParsedAsmDiag:d_tail = raw parse_nitsm83_diag_line("1 error, so there's no ROM");
+    if (d_cont.matched || d_bare.matched || d_tail.matched) {
+        pass 18i32;
+    }
+
+    pass 0i32;
+};
+
+// Emits a 100% dual-assembler (`nitsm83` + `RGBDS 1.0.4`) DMG cartridge `.asm` (valid in both `nitsm83` and RGBDS 1.0.4!)
+async func:emit_seed_cartridge_asm = int32() {
+    TextWriter<LineBufWriter<ByteWriter>>:out = relay std_out();
+    Duration:dl = raw duration_ms(5000i64);
+
+    relay await text_write_line(@out, "; ==============================================================================", dl);
+    relay await text_write_line(@out, "; AUTO-EMITTED BY nitgb_seed.npk (Phase-0 Pure-Nitpick DMG SDK Seed)", dl);
+    relay await text_write_line(@out, "; Targets all 9 dual-assembler (nitsm83 + RGBDS 1.0.4) SM83 rules", dl);
+    relay await text_write_line(@out, "; Made with Gemini 4 Carbon", dl);
+    relay await text_write_line(@out, "; ==============================================================================", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "DEF k_rLCDC EQU $FF40", dl);
+    relay await text_write_line(@out, "DEF k_rLY   EQU $FF44", dl);
+    relay await text_write_line(@out, "DEF k_rDMA  EQU $FF46", dl);
+    relay await text_write_line(@out, "DEF k_rBGP  EQU $FF47", dl);
+    relay await text_write_line(@out, "DEF k_rOBP0 EQU $FF48", dl);
+    relay await text_write_line(@out, "DEF k_rOBP1 EQU $FF49", dl);
+    relay await text_write_line(@out, "DEF k_rTIMA EQU $FF05", dl);
+    relay await text_write_line(@out, "DEF k_rTMA  EQU $FF06", dl);
+    relay await text_write_line(@out, "DEF k_rTAC  EQU $FF07", dl);
+    relay await text_write_line(@out, "DEF k_rIF   EQU $FF0F", dl);
+    relay await text_write_line(@out, "DEF k_rNR30 EQU $FF1A", dl);
+    relay await text_write_line(@out, "DEF k_rNR52 EQU $FF26", dl);
+    relay await text_write_line(@out, "DEF k_rIE   EQU $FFFF", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Rule 7: Explicitly reserve RST & IRQ vectors ($0000-$0067) in ROM0", dl);
+    relay await text_write_line(@out, "SECTION \"Vec_RstAndIrq\", ROM0[$0000]", dl);
+    relay await text_write_line(@out, "f_rst00:", dl);
+    relay await text_write_line(@out, "    ret", dl);
+    relay await text_write_line(@out, "    ds $0040 - @, 0", dl);
+    relay await text_write_line(@out, "f_vec_vblank:", dl);
+    relay await text_write_line(@out, "    jp f_isr_vblank", dl);
+    relay await text_write_line(@out, "    ds $0048 - @, 0", dl);
+    relay await text_write_line(@out, "f_vec_stat:", dl);
+    relay await text_write_line(@out, "    reti", dl);
+    relay await text_write_line(@out, "    ds $0050 - @, 0", dl);
+    relay await text_write_line(@out, "f_vec_timer:", dl);
+    relay await text_write_line(@out, "    jp f_isr_timer", dl);
+    relay await text_write_line(@out, "    ds $0058 - @, 0", dl);
+    relay await text_write_line(@out, "f_vec_serial:", dl);
+    relay await text_write_line(@out, "    reti", dl);
+    relay await text_write_line(@out, "    ds $0060 - @, 0", dl);
+    relay await text_write_line(@out, "f_vec_joypad:", dl);
+    relay await text_write_line(@out, "    reti", dl);
+    relay await text_write_line(@out, "    ds $0068 - @, 0", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Rule 7 & §4: Reserve $0100-$014F with 48 zero bytes at $0104-$0133 (no Nintendo logo)", dl);
+    relay await text_write_line(@out, "SECTION \"Cart_Header\", ROM0[$0100]", dl);
+    relay await text_write_line(@out, "f_header_entry:", dl);
+    relay await text_write_line(@out, "    nop", dl);
+    relay await text_write_line(@out, "    jp f_boot_crt", dl);
+    relay await text_write_line(@out, "    ds $0134 - @, 0", dl);
+    relay await text_write_line(@out, "    db \"NITGB SEED\", 0, 0, 0, 0, 0", dl);
+    relay await text_write_line(@out, "    ds $0150 - @, 0", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Rule 8: HRAM OAM DMA routine ($FF80..$FF89, ASSERT <= 10 B) copied at boot", dl);
+    relay await text_write_line(@out, "SECTION \"ROM_OamDmaImage\", ROM0", dl);
+    relay await text_write_line(@out, "k_oam_dma_rom:", dl);
+    relay await text_write_line(@out, "LOAD \"HRAM_OamDma\", HRAM[$FF80]", dl);
+    relay await text_write_line(@out, "h_oam_dma::", dl);
+    relay await text_write_line(@out, "    ld a, HIGH(v_shadow_oam)", dl);
+    relay await text_write_line(@out, "    ldh [k_rDMA], a", dl);
+    relay await text_write_line(@out, "    ld a, 40", dl);
+    relay await text_write_line(@out, ".l_wait:", dl);
+    relay await text_write_line(@out, "    dec a", dl);
+    relay await text_write_line(@out, "    jr nz, .l_wait", dl);
+    relay await text_write_line(@out, "    ret", dl);
+    relay await text_write_line(@out, "h_oam_dma_end:", dl);
+    relay await text_write_line(@out, "ASSERT (h_oam_dma_end - h_oam_dma) <= 10", dl);
+    relay await text_write_line(@out, "ENDL", dl);
+    relay await text_write_line(@out, "k_oam_dma_rom_end:", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "SECTION \"ROM_BootCRT\", ROM0", dl);
+    relay await text_write_line(@out, "f_boot_crt::", dl);
+    relay await text_write_line(@out, "    di", dl);
+    relay await text_write_line(@out, "    ; Safe LCD disable inline before any call/push", dl);
+    relay await text_write_line(@out, "    ldh a, [k_rLCDC]", dl);
+    relay await text_write_line(@out, "    bit 7, a", dl);
+    relay await text_write_line(@out, "    jr z, .l_lcd_off", dl);
+    relay await text_write_line(@out, ".l_wait_vb:", dl);
+    relay await text_write_line(@out, "    ldh a, [k_rLY]", dl);
+    relay await text_write_line(@out, "    cp 144", dl);
+    relay await text_write_line(@out, "    jr c, .l_wait_vb", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, "    ldh [k_rLCDC], a", dl);
+    relay await text_write_line(@out, ".l_lcd_off:", dl);
+    relay await text_write_line(@out, "    ; Silence APU CH3 DAC and master sound", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, "    ldh [k_rNR30], a", dl);
+    relay await text_write_line(@out, "    ldh [k_rNR52], a", dl);
+    relay await text_write_line(@out, "    ; Rule 8: Inline clear ALL WRAM0 ($C000..$DFFF) and HRAM ($FF8A..$FFFE)", dl);
+    relay await text_write_line(@out, "    ; strictly BEFORE initializing SP or executing the first call/push!", dl);
+    relay await text_write_line(@out, "    ld hl, $C000", dl);
+    relay await text_write_line(@out, "    ld bc, $2000", dl);
+    relay await text_write_line(@out, ".l_zero_wram:", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, "    ld [hl+], a", dl);
+    relay await text_write_line(@out, "    dec bc", dl);
+    relay await text_write_line(@out, "    ld a, b", dl);
+    relay await text_write_line(@out, "    or c", dl);
+    relay await text_write_line(@out, "    jr nz, .l_zero_wram", dl);
+    relay await text_write_line(@out, "    ld hl, $FF8A", dl);
+    relay await text_write_line(@out, "    ld b, ($FFFF - $FF8A)", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, ".l_zero_hram:", dl);
+    relay await text_write_line(@out, "    ld [hl+], a", dl);
+    relay await text_write_line(@out, "    dec b", dl);
+    relay await text_write_line(@out, "    jr nz, .l_zero_hram", dl);
+    relay await text_write_line(@out, "    ld sp, v_stack_top", dl);
+    relay await text_write_line(@out, "    ; Copy OAM DMA routine into HRAM $FF80..$FF89", dl);
+    relay await text_write_line(@out, "    ld hl, k_oam_dma_rom", dl);
+    relay await text_write_line(@out, "    ld de, h_oam_dma", dl);
+    relay await text_write_line(@out, "    ld b, (k_oam_dma_rom_end - k_oam_dma_rom)", dl);
+    relay await text_write_line(@out, ".l_copy_dma:", dl);
+    relay await text_write_line(@out, "    ld a, [hl+]", dl);
+    relay await text_write_line(@out, "    ld [de], a", dl);
+    relay await text_write_line(@out, "    inc de", dl);
+    relay await text_write_line(@out, "    dec b", dl);
+    relay await text_write_line(@out, "    jr nz, .l_copy_dma", dl);
+    relay await text_write_line(@out, "    ; Load comptime-encoded 2bpp Carbon-6 Core tile into $8000 (tile 0 blank, tile 1 diamond)", dl);
+    relay await text_write_line(@out, "    ld hl, $8000", dl);
+    relay await text_write_line(@out, "    ld b, 32", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, ".l_clr_vram:", dl);
+    relay await text_write_line(@out, "    ld [hl+], a", dl);
+    relay await text_write_line(@out, "    dec b", dl);
+    relay await text_write_line(@out, "    jr nz, .l_clr_vram", dl);
+    relay await text_write_line(@out, "    ld hl, k_tile_diamond", dl);
+    relay await text_write_line(@out, "    ld de, $8010", dl);
+    relay await text_write_line(@out, "    ld b, 16", dl);
+    relay await text_write_line(@out, ".l_cp_tile:", dl);
+    relay await text_write_line(@out, "    ld a, [hl+]", dl);
+    relay await text_write_line(@out, "    ld [de], a", dl);
+    relay await text_write_line(@out, "    inc de", dl);
+    relay await text_write_line(@out, "    dec b", dl);
+    relay await text_write_line(@out, "    jr nz, .l_cp_tile", dl);
+    relay await text_write_line(@out, "    ; Seed Shadow OAM sprite 0 at (84, 76) using tile $01", dl);
+    relay await text_write_line(@out, "    ld a, 76", dl);
+    relay await text_write_line(@out, "    ld [v_shadow_oam + 0], a", dl);
+    relay await text_write_line(@out, "    ld a, 84", dl);
+    relay await text_write_line(@out, "    ld [v_shadow_oam + 1], a", dl);
+    relay await text_write_line(@out, "    ld a, 1", dl);
+    relay await text_write_line(@out, "    ld [v_shadow_oam + 2], a", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, "    ld [v_shadow_oam + 3], a", dl);
+    relay await text_write_line(@out, "    call h_oam_dma", dl);
+    relay await text_write_line(@out, "    ; Set canonical DMG palettes (BGP=$E4, OBP0=$E0, OBP1=$C0) and 4096 Hz Timer", dl);
+    relay await text_write_line(@out, "    ld a, $E4", dl);
+    relay await text_write_line(@out, "    ldh [k_rBGP], a", dl);
+    relay await text_write_line(@out, "    ld a, $E0", dl);
+    relay await text_write_line(@out, "    ldh [k_rOBP0], a", dl);
+    relay await text_write_line(@out, "    ld a, $C0", dl);
+    relay await text_write_line(@out, "    ldh [k_rOBP1], a", dl);
+    relay await text_write_line(@out, "    ld a, 188", dl);
+    relay await text_write_line(@out, "    ldh [k_rTMA], a", dl);
+    relay await text_write_line(@out, "    ldh [k_rTIMA], a", dl);
+    relay await text_write_line(@out, "    ld a, $04", dl);
+    relay await text_write_line(@out, "    ldh [k_rTAC], a", dl);
+    relay await text_write_line(@out, "    xor a", dl);
+    relay await text_write_line(@out, "    ldh [k_rIF], a", dl);
+    relay await text_write_line(@out, "    ld a, $05", dl);
+    relay await text_write_line(@out, "    ldh [k_rIE], a", dl);
+    relay await text_write_line(@out, "    ld a, $93", dl);
+    relay await text_write_line(@out, "    ldh [k_rLCDC], a", dl);
+    relay await text_write_line(@out, "    ei", dl);
+    relay await text_write_line(@out, ".l_main_loop:", dl);
+    relay await text_write_line(@out, "    halt", dl);
+    relay await text_write_line(@out, "    nop", dl);
+    relay await text_write_line(@out, "    ld a, [v_frame_ticks]", dl);
+    relay await text_write_line(@out, "    add a, 40", dl);
+    relay await text_write_line(@out, "    ld [v_shadow_oam + 1], a", dl);
+    relay await text_write_line(@out, "    jr .l_main_loop", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Verified VBlankISR (WCET = 736 T <= 4560 T; saves AF & HL)", dl);
+    relay await text_write_line(@out, "SECTION \"ROM_IsrVBlank\", ROM0", dl);
+    relay await text_write_line(@out, "f_isr_vblank::", dl);
+    relay await text_write_line(@out, "    push af", dl);
+    relay await text_write_line(@out, "    push hl", dl);
+    relay await text_write_line(@out, "    call h_oam_dma", dl);
+    relay await text_write_line(@out, "    ld hl, v_frame_ticks", dl);
+    relay await text_write_line(@out, "    inc [hl]", dl);
+    relay await text_write_line(@out, "    pop hl", dl);
+    relay await text_write_line(@out, "    pop af", dl);
+    relay await text_write_line(@out, "    reti", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Verified TimerISR (saves AF & HL around `inc [hl]` — NITGB-VERIFY-001 compliant!)", dl);
+    relay await text_write_line(@out, "SECTION \"ROM_IsrTimer\", ROM0", dl);
+    relay await text_write_line(@out, "f_isr_timer::", dl);
+    relay await text_write_line(@out, "    push af", dl);
+    relay await text_write_line(@out, "    push hl", dl);
+    relay await text_write_line(@out, "    ld hl, v_timer_ticks", dl);
+    relay await text_write_line(@out, "    inc [hl]", dl);
+    relay await text_write_line(@out, "    pop hl", dl);
+    relay await text_write_line(@out, "    pop af", dl);
+    relay await text_write_line(@out, "    reti", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "SECTION \"ROM_Assets\", ROM0", dl);
+    relay await text_write_line(@out, "k_tile_diamond::", dl);
+    relay await text_write_line(@out, "    db $18, $18, $3C, $24, $7E, $5A, $FF, $DB", dl);
+    relay await text_write_line(@out, "    db $FF, $DB, $7E, $5A, $3C, $24, $18, $18", dl);
+    relay await text_write_line(@out, "k_attribution::", dl);
+    relay await text_write_line(@out, "    db \"nitgb Phase-0 Seed Cartridge - Made with Gemini 4 Carbon\", 0", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "SECTION \"WRAM_ShadowOAM\", WRAM0[$C000]", dl);
+    relay await text_write_line(@out, "v_shadow_oam::", dl);
+    relay await text_write_line(@out, "    ds 160", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "; Disjoint 5-root UNION static-frame scratch pools + state in WRAM0", dl);
+    relay await text_write_line(@out, "SECTION \"WRAM_StateAndFrames\", WRAM0[$C100]", dl);
+    relay await text_write_line(@out, "v_frame_ticks::", dl);
+    relay await text_write_line(@out, "    db", dl);
+    relay await text_write_line(@out, "v_timer_ticks::", dl);
+    relay await text_write_line(@out, "    db", dl);
+    relay await text_write_line(@out, "UNION", dl);
+    relay await text_write_line(@out, "v_main_leaf_a_scratch:", dl);
+    relay await text_write_line(@out, "    ds 4", dl);
+    relay await text_write_line(@out, "NEXTU", dl);
+    relay await text_write_line(@out, "v_main_leaf_b_scratch:", dl);
+    relay await text_write_line(@out, "    ds 6", dl);
+    relay await text_write_line(@out, "ENDU", dl);
+    relay await text_write_line(@out, "", dl);
+    relay await text_write_line(@out, "SECTION \"WRAM_Stack\", WRAM0[$DF00]", dl);
+    relay await text_write_line(@out, "    ds 256", dl);
+    relay await text_write_line(@out, "v_stack_top::", dl);
+    pass 0i32;
+};
+
+async func:main = int32(cstring[]:_~argv) {
+    int32:rc = raw run_contract_selftests();
+    if (rc != 0i32) {
+        exit rc;
+    }
+    int32:ec = (await emit_seed_cartridge_asm()) ?| 70i32;
+    exit ec;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (LimitViolated)     { exit 81i32; },
+        (RequiresViolated)  { exit 82i32; },
+        (IntOverflow)       { exit 83i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (ShiftRange)        { exit 85i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (DeadlineExceeded)  { exit 88i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (HeapOom)           { exit 92i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

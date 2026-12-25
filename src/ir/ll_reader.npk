@@ -1,0 +1,1908 @@
+// ll_reader.npk — Post-`opt` LLVM 20.1.8 Function, Basic-Block, SSA Instruction & `!dbg` Parser (Track C, WP-14)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:ll_reader;
+
+use "../core/intern.npk".*;
+use "./ll_lexer.npk".*;
+use "./ll_globals.npk".*;
+
+#[derive(Copy)]
+pub enum:OpKind = {
+    None;
+    Imm;
+    Reg;
+    Global;
+};
+
+pub struct:LlOperand = {
+    OpKind:kind;
+    int32:imm;               // Exact integer value when in [-32768, 65535] (masked to 8/16 bits on lowering)
+    string:sym;              // `%ssa`, `@global`, or `"status_ok"` / `"undef"` provenance on Imm
+    int32:bit_width;         // 0 (`{ i32 }` / `void`), 1, 8, 16, 32, 64 (or < 0 for unsupported width/vector/float/multi-field struct)
+    bool:out_of_i16_range;   // true on parse failure, non-zero constant error status, or literal exceeding [-32768, 65535] / type bounds
+};
+
+#[derive(Copy)]
+pub enum:CmpPred = {
+    Eq;
+    Ne;
+    Ult;
+    Ule;
+    Ugt;
+    Uge;
+    Slt;
+    Sle;
+    Sgt;
+    Sge;
+};
+
+#[derive(Copy)]
+pub enum:LlOp = {
+    Nop;
+    Move;
+    Add;
+    Sub;
+    Mul;
+    UDiv;
+    SDiv;
+    URem;
+    SRem;
+    And;
+    Or;
+    Xor;
+    Shl;
+    LShr;
+    AShr;
+    ICmp;
+    Trunc;
+    ZExt;
+    SExt;
+    Select;
+    Phi;
+    Alloca;
+    Gep;          // dst = base_ptr + imm_offset + (idx_op * scale); alloca_bytes = sizeof(indexed container); c.imm >= 1 when bounded
+    Load;
+    Store;
+    InsertValue;
+    ExtractValue;
+    Call;
+    Br;
+    CondBr;
+    Switch;
+    Ret;
+    RetVoid;
+    Unreachable;
+    Unsupported;
+};
+
+pub struct:PhiIncoming = {
+    LlOperand:val;
+    string:pred_bb;
+};
+
+pub struct:SwitchArm = {
+    int32:case_val;
+    bool:out_of_range;
+    string:target_bb;
+};
+
+pub struct:LlInstr = {
+    LlOp:op;
+    string:dst;             // `%ssa` destination (empty if void)
+    int32:dst_bits;         // 0, 1, 8, 16, 32, 64 (or < 0 when unsupported)
+    CmpPred:pred;
+    LlOperand:a;
+    LlOperand:b;
+    LlOperand:c;
+    int32:gep_const_off;
+    int32:gep_idx_scale;
+    int32:alloca_bytes;
+    string:callee;          // `@fn` for Call, target BB for Br/CondBr, or error reason for Unsupported
+    string:false_bb;        // false target BB for CondBr, or default BB for Switch
+    List<LlOperand>:call_args;
+    List<PhiIncoming>:phi_in;
+    List<SwitchArm>:sw_arms;
+    string:raw_line;
+    int32:dbg_line;
+    int32:dbg_col;
+};
+
+pub struct:LlBlock = {
+    string:label;
+    List<LlInstr>:instrs;
+};
+
+pub struct:LlParam = {
+    string:name;
+    string:ty_str;
+    int32:bits;
+    bool:is_ptr;
+};
+
+pub struct:LlFn = {
+    string:llvm_name;
+    string:ret_ty;
+    int32:ret_bits;         // 0 (void / `{ i32 }` status-only NIL), 1, 8, 16, 32, 64, or < 0 if unsupported
+    int32:rom_bank;         // 0 = ROM0, >= 1 = explicit ROMX[bank], -1 = malformed `romx_b0`
+    List<LlParam>:params;
+    List<LlBlock>:blocks;
+};
+
+pub struct:DbgLocEntry = {
+    int32:md_id;
+    int32:line;
+    int32:col;
+};
+
+pub struct:LlModule = {
+    string:source_file;
+    List<NamedStructTy>:structs;
+    List<LlGlobal>:globals;
+    List<LlFn>:fns;
+    List<string>:parse_errors;
+};
+
+pub func:copy_operand = LlOperand(LlOperand:src) never fails {
+    pass LlOperand{
+        kind: src.kind,
+        imm: src.imm,
+        sym: string_concat(src.sym, ""),
+        bit_width: src.bit_width,
+        out_of_i16_range: src.out_of_i16_range
+    };
+};
+
+pub func:clone_operand = LlOperand(LlOperand->:src) never fails {
+    pass LlOperand{
+        kind: src.kind,
+        imm: src.imm,
+        sym: string_concat(src.sym, ""),
+        bit_width: src.bit_width,
+        out_of_i16_range: src.out_of_i16_range
+    };
+};
+
+pub func:op_none = LlOperand() never fails {
+    pass LlOperand{ kind: OpKind.None, imm: 0i32, sym: "", bit_width: 0i32, out_of_i16_range: false };
+};
+
+pub func:op_imm = LlOperand(int32:v, int32:bits) never fails {
+    pass LlOperand{ kind: OpKind.Imm, imm: v, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+};
+
+func:op_bad_imm = LlOperand(int32:bits) never fails {
+    pass LlOperand{ kind: OpKind.Imm, imm: 100000i32, sym: "", bit_width: bits, out_of_i16_range: true };
+};
+
+// Looks up the single field type of a 1-field wrapper `%NamedStruct` (or returns `""` for multi-field / unknown structs).
+func:single_field_wrapper_elem_ty = string(string:ty_raw, List<NamedStructTy>->:structs) never fails {
+    string:nt = raw ll_norm_struct_name(ty_raw);
+    int64:si = 0i64;
+    while (si < structs.count) decreases (structs.count - si) {
+        if (string_equals((<-structs)[si].name, nt)) {
+            if ((!(<-structs)[si].has_ptr_field) && (!(<-structs)[si].has_unknown_field) &&
+                ((<-structs)[si].byte_size > 0i32) && ((<-structs)[si].field_types.count == 1i64)) {
+                pass string_concat((<-structs)[si].field_types[0i64], "");
+            }
+            pass "";
+        }
+        si = si + 1i64;
+    }
+    // Built-in 1-field SDK capability tokens when typedef lines are omitted in standalone IR snippets
+    if ((raw str_ends(nt, ".LcdOffToken")) || string_equals(nt, "%LcdOffToken") ||
+        (raw str_ends(nt, ".Ch3WaveLock")) || string_equals(nt, "%Ch3WaveLock") ||
+        (raw str_ends(nt, ".PaletteGuard")) || string_equals(nt, "%PaletteGuard") ||
+        (raw str_ends(nt, ".HBlankToken")) || string_equals(nt, "%HBlankToken")) {
+        pass "i8";
+    }
+    if ((raw str_ends(nt, ".VBlankToken")) || string_equals(nt, "%VBlankToken")) {
+        pass "i16";
+    }
+    pass "";
+};
+
+// Maps an LLVM IR type string to its exact bit width using `structs` (`A3`: zero `%` wildcards!):
+//   - `0` for `void` / `{ i32 }` (status-only `NIL` tuple)
+//   - `1`, `8`, `16` (including `ptr`), `32`, `64`
+//   - Single-field scalar wrapper structs (`%LcdOffToken`, `%HBlankToken`, etc.) map to their single field's bit width
+//   - `{ ValTy, i32 }` and `{ ValTy, i1 }` map to `ty_to_bits_ctx(ValTy, structs)` when `ValTy` is a valid non-void value (`> 0`)
+//   - `-2` for SIMD vector types `<N x T>`
+//   - `-3` for floating-point types (`half`, `bfloat`, `float`, `double`, `fp128`, `x86_fp80`)
+//   - `-1` for multi-field structs (`%JoyState`, `%Bcd6`, etc.), odd integer widths (`i24`, `i128`), or unknown aggregates
+func:ty_to_bits_depth = int32(string:ty_raw, List<NamedStructTy>->:structs, int32:depth_left) never fails {
+    if (depth_left <= 0i32) { pass -1i32; }
+    string:t = raw trim_ascii(ty_raw);
+    if (string_equals(t, "void")) { pass 0i32; }
+    if (string_equals(t, "i1"))   { pass 1i32; }
+    if (string_equals(t, "i8"))   { pass 8i32; }
+    if (string_equals(t, "i16") || string_equals(t, "ptr")) { pass 16i32; }
+    if (string_equals(t, "i32"))  { pass 32i32; }
+    if (string_equals(t, "i64"))  { pass 64i32; }
+    if ((raw str_starts(t, "<")) && (!(raw str_starts(t, "<{"))) && (raw str_ends(t, ">"))) {
+        pass -2i32;
+    }
+    if (string_equals(t, "float") || string_equals(t, "double") || string_equals(t, "half") ||
+        string_equals(t, "bfloat") || string_equals(t, "fp128") || string_equals(t, "x86_fp80")) {
+        pass -3i32;
+    }
+    if (raw str_starts(t, "%")) {
+        string:fty = raw single_field_wrapper_elem_ty(t, structs);
+        if (fty.len > 0i64) {
+            int32:fb = raw ty_to_bits_depth(fty, structs, depth_left - 1i32);
+            if (fb > 0i32) { pass fb; }
+            if (fb < -1i32) { pass fb; }
+        }
+        pass -1i32;
+    }
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        string:inner = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        List<string>:f = raw ll_split_top_commas(inner);
+        if (f.count == 1i64) {
+            if (string_equals(f[0i64], "i32")) { pass 0i32; }
+            int32:b1 = raw ty_to_bits_depth(f[0i64], structs, depth_left - 1i32);
+            if (b1 == 0i32) { pass -1i32; }
+            pass b1;
+        }
+        if ((f.count == 2i64) && (string_equals(f[1i64], "i32") || string_equals(f[1i64], "i1"))) {
+            int32:b0 = raw ty_to_bits_depth(f[0i64], structs, depth_left - 1i32);
+            if (b0 == 0i32) { pass -1i32; }
+            pass b0;
+        }
+        pass -1i32;
+    }
+    pass -1i32;
+};
+
+pub func:ty_to_bits_ctx = int32(string:ty_raw, List<NamedStructTy>->:structs) never fails {
+    pass (raw ty_to_bits_depth(ty_raw, structs, 8i32));
+};
+
+pub func:ty_to_bits = int32(string:ty_raw) never fails {
+    List<NamedStructTy>:empty = raw list_init::<NamedStructTy>(1i64);
+    pass (raw ty_to_bits_ctx(ty_raw, @empty));
+};
+
+func:imm_fits_declared_bits = bool(int64:iv, int32:bits) never fails {
+    if (bits <= 0i32) { pass false; }
+    if (bits == 1i32) { pass ((iv >= -1i64) && (iv <= 1i64)); }
+    if (bits == 8i32) { pass ((iv >= -128i64) && (iv <= 255i64)); }
+    if (bits == 16i32) { pass ((iv >= -32768i64) && (iv <= 65535i64)); }
+    // For `i32` and `i64`, any constant outside `[-32768, 65535]` cannot fit in signed OR unsigned 16-bit SM83!
+    pass ((iv >= -32768i64) && (iv <= 65535i64));
+};
+
+// Strips LLVM parameter/argument attributes (`noundef`, `nonnull`, `dereferenceable(4)`, `align 8`, `captures(none)`, etc.)
+// from the remainder after `<Type>`, setting `bad_abi_attr = true` on ABI-changing attributes (`byval`, `sret`, `inalloca`, etc.).
+func:strip_param_or_arg_attrs = string(string:rest_in, bool->:bad_abi_attr) never fails {
+    string:r = raw trim_ascii(rest_in);
+    int32:guard = 24i32;
+    while ((r.len > 0i64) && (guard > 0i32)) decreases guard {
+        guard = guard - 1i32;
+        if ((raw str_starts(r, "byval")) || (raw str_starts(r, "sret")) ||
+            (raw str_starts(r, "inalloca")) || (raw str_starts(r, "preallocated")) ||
+            (raw str_starts(r, "swiftasync")) || (raw str_starts(r, "swifterror")) ||
+            (raw str_starts(r, "swiftself"))) {
+            <-bad_abi_attr = true;
+            pass "";
+        }
+        // Quick exit when `r` already starts with a value token (`%reg`, `@glob`, `{...}`, numeric literal, or literal keyword)
+        string:rc = string_concat(r, "");
+        fixed uint8[]:rb = string_bytes(rc);
+        uint8:c0 = rb[0i64];
+        if ((c0 == 37u8) || (c0 == 64u8) || (c0 == 123u8) || (c0 == 91u8) || (c0 == 60u8) ||
+            (c0 == 45u8) || (c0 == 43u8) || ((c0 >= 48u8) && (c0 <= 57u8))) {
+            pass r;
+        }
+        if (string_equals(r, "true") || string_equals(r, "false") || string_equals(r, "zeroinitializer") ||
+            string_equals(r, "null") || string_equals(r, "undef") || string_equals(r, "poison")) {
+            pass r;
+        }
+        if (raw str_starts(r, "align ")) {
+            string:af = raw trim_ascii(raw slice_safe(r, 6i64, r.len));
+            fixed uint8[]:afb = string_bytes(af);
+            int64:ak = 0i64;
+            while ((ak < afb.len) && (afb[ak] >= 48u8) && (afb[ak] <= 57u8)) decreases (afb.len - ak) {
+                ak = ak + 1i64;
+            }
+            if (ak > 0i64) {
+                r = raw trim_ascii(raw slice_safe(af, ak, af.len));
+                continue;
+            }
+        }
+        // Parenthesized attribute: `dereferenceable(4)`, `dereferenceable_or_null(8)`, `align(8)`, `captures(none)`, `range(...)`, `nofpclass(...)`
+        int64:w_end = 0i64;
+        while ((w_end < rb.len) && (!(raw ascii_is_ws(rb[w_end]))) && (rb[w_end] != 40u8)) decreases (rb.len - w_end) {
+            w_end = w_end + 1i64;
+        }
+        if ((w_end > 0i64) && (w_end < rb.len) && (rb[w_end] == 40u8)) {
+            int32:pdep = 0i32;
+            int64:pi = w_end;
+            int64:prp = -1i64;
+            while (pi < rb.len) decreases (rb.len - pi) {
+                if (rb[pi] == 40u8) { pdep = pdep + 1i32; }
+                if (rb[pi] == 41u8) {
+                    pdep = pdep - 1i32;
+                    if (pdep == 0i32) { prp = pi; break; }
+                }
+                pi = pi + 1i64;
+            }
+            if (prp < 0i64) {
+                <-bad_abi_attr = true;
+                pass "";
+            }
+            r = raw trim_ascii(raw slice_safe(r, prp + 1i64, r.len));
+            continue;
+        }
+        // Bare word attribute (`noundef`, `nonnull`, `nocapture`, `readonly`, `writeonly`, `readnone`, `zeroext`, `signext`, etc.)
+        if ((w_end > 0i64) && (w_end < rb.len) && (raw ascii_is_ws(rb[w_end]))) {
+            string:attr_w = raw slice_safe(r, 0i64, w_end);
+            if (string_equals(attr_w, "noundef") || string_equals(attr_w, "nonnull") ||
+                string_equals(attr_w, "nocapture") || string_equals(attr_w, "readonly") ||
+                string_equals(attr_w, "writeonly") || string_equals(attr_w, "readnone") ||
+                string_equals(attr_w, "zeroext") || string_equals(attr_w, "signext") ||
+                string_equals(attr_w, "inreg") || string_equals(attr_w, "returned") ||
+                string_equals(attr_w, "immarg") || string_equals(attr_w, "nofree") ||
+                string_equals(attr_w, "nosync") || string_equals(attr_w, "noalias") ||
+                string_equals(attr_w, "willreturn") || string_equals(attr_w, "nounwind") ||
+                string_equals(attr_w, "writable") || string_equals(attr_w, "dead_on_unwind")) {
+                r = raw trim_ascii(raw slice_safe(r, w_end + 1i64, r.len));
+                continue;
+            }
+        }
+        break;
+    }
+    pass r;
+};
+
+// Splits `<Type> [<Attrs...>] <Value>` into `out_ty` and `out_val` (handling `{...}`, `<...>`, `[...]`, `%"quoted"`, and scalar types).
+func:split_typed_value = bool(string:tv_raw, string->:out_ty, string->:out_val, bool->:bad_abi_attr) never fails {
+    string:s = raw trim_ascii(tv_raw);
+    <-bad_abi_attr = false;
+    string:ty = "";
+    string:rest = "";
+    if ((raw str_starts(s, "{")) || (raw str_starts(s, "<")) || (raw str_starts(s, "["))) {
+        fixed uint8[]:sb = string_bytes(s);
+        int32:dep = 0i32;
+        bool:in_q = false;
+        int64:rc = -1i64;
+        int64:k = 0i64;
+        while (k < sb.len) decreases (sb.len - k) {
+            uint8:ch = sb[k];
+            if (ch == 34u8) {
+                in_q = !in_q;
+            } else {
+                if (!in_q) {
+                    if ((ch == 123u8) || (ch == 60u8) || (ch == 91u8)) { dep = dep + 1i32; }
+                    if ((ch == 125u8) || (ch == 62u8) || (ch == 93u8)) {
+                        dep = dep - 1i32;
+                        if (dep == 0i32) { rc = k; break; }
+                    }
+                }
+            }
+            k = k + 1i64;
+        }
+        if (rc <= 0i64) {
+            <-out_ty = "";
+            <-out_val = "";
+            pass false;
+        }
+        ty = raw trim_ascii(raw slice_safe(s, 0i64, rc + 1i64));
+        rest = raw trim_ascii(raw slice_safe(s, rc + 1i64, s.len));
+    } else {
+        if (raw str_starts(s, "%\"")) {
+            int64:q2 = raw find_byte_from(s, 34u8, 2i64);
+            if (q2 <= 1i64) {
+                <-out_ty = "";
+                <-out_val = "";
+                pass false;
+            }
+            ty = raw trim_ascii(raw slice_safe(s, 0i64, q2 + 1i64));
+            rest = raw trim_ascii(raw slice_safe(s, q2 + 1i64, s.len));
+        } else {
+            int64:sp = raw find_byte_from(s, 32u8, 0i64);
+            if (sp <= 0i64) {
+                <-out_ty = "";
+                <-out_val = "";
+                pass false;
+            }
+            ty = raw trim_ascii(raw slice_safe(s, 0i64, sp));
+            rest = raw trim_ascii(raw slice_safe(s, sp + 1i64, s.len));
+        }
+    }
+    string:vl = raw strip_param_or_arg_attrs(rest, bad_abi_attr);
+    <-out_ty = move(ty);
+    <-out_val = move(vl);
+    pass ((!(<-bad_abi_attr)) && ((<-out_ty).len > 0i64) && ((<-out_val).len > 0i64));
+};
+
+// Recursively parses `<Val>` against exact LLVM type `<Ty>` (`A3`: full aggregate constant validation, `true` -> `1`, status == `0`).
+func:parse_val_for_type_depth = LlOperand(
+    string:ty_raw,
+    string:val_raw,
+    List<NamedStructTy>->:structs,
+    int32:depth_left
+) never fails {
+    if (depth_left <= 0i32) { pass (raw op_bad_imm(-1i32)); }
+    string:t = raw trim_ascii(ty_raw);
+    string:v = raw trim_ascii(val_raw);
+    int64:dp = raw find_sub_from(v, ", !dbg", 0i64);
+    if (dp >= 0i64) { v = raw trim_ascii(raw slice_safe(v, 0i64, dp)); }
+
+    int32:bits = raw ty_to_bits_ctx(t, structs);
+    if (v.len == 0i64) {
+        pass (raw op_bad_imm(bits));
+    }
+    if (raw str_starts(v, "%")) {
+        pass LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: move(v), bit_width: bits, out_of_i16_range: (bits < 0i32) };
+    }
+    if (raw str_starts(v, "@")) {
+        bool:bad_g = (bits < 0i32) || (!string_equals(t, "ptr"));
+        int32:gbw = 16i32;
+        if (bits < 0i32) { gbw = bits; }
+        pass LlOperand{ kind: OpKind.Global, imm: 0i32, sym: move(v), bit_width: gbw, out_of_i16_range: bad_g };
+    }
+    if (bits < 0i32) {
+        pass (raw op_bad_imm(bits));
+    }
+
+    // 1. Anonymous struct / tuple type `{ ... }`
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        if (string_equals(v, "zeroinitializer")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+        }
+        if (string_equals(v, "undef") || string_equals(v, "poison")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "undef", bit_width: bits, out_of_i16_range: false };
+        }
+        if ((!(raw str_starts(v, "{"))) || (!(raw str_ends(v, "}")))) {
+            pass (raw op_bad_imm(bits));
+        }
+        List<string>:tf = raw ll_split_top_commas(raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64)));
+        List<string>:vf = raw ll_split_top_commas(raw trim_ascii(raw slice_safe(v, 1i64, v.len - 1i64)));
+        if (vf.count != tf.count) {
+            pass (raw op_bad_imm(bits));
+        }
+        if (tf.count == 1i64) {
+            string:ft0 = "";
+            string:fv0 = "";
+            bool:bad0 = false;
+            if (!(raw split_typed_value(vf[0i64], @ft0, @fv0, @bad0))) { pass (raw op_bad_imm(bits)); }
+            if (!string_equals(raw ll_norm_struct_name(ft0), raw ll_norm_struct_name(tf[0i64]))) {
+                pass (raw op_bad_imm(bits));
+            }
+            LlOperand:e0 = raw parse_val_for_type_depth(tf[0i64], fv0, structs, depth_left - 1i32);
+            if (e0.out_of_i16_range || (e0.kind != OpKind.Imm)) { pass (raw op_bad_imm(bits)); }
+            if (string_equals(tf[0i64], "i32")) {
+                // `{ i32 <status> }`: status MUST equal `0` (`A2` & `A3`)!
+                if (e0.imm != 0i32) { pass (raw op_bad_imm(0i32)); }
+                pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: 0i32, out_of_i16_range: false };
+            }
+            pass LlOperand{ kind: OpKind.Imm, imm: e0.imm, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+        }
+        if ((tf.count == 2i64) && (string_equals(tf[1i64], "i32") || string_equals(tf[1i64], "i1"))) {
+            string:ft_val = "";
+            string:fv_val = "";
+            bool:bad_v = false;
+            if (!(raw split_typed_value(vf[0i64], @ft_val, @fv_val, @bad_v))) { pass (raw op_bad_imm(bits)); }
+            if (!string_equals(raw ll_norm_struct_name(ft_val), raw ll_norm_struct_name(tf[0i64]))) {
+                pass (raw op_bad_imm(bits));
+            }
+            LlOperand:ev = raw parse_val_for_type_depth(tf[0i64], fv_val, structs, depth_left - 1i32);
+            if (ev.out_of_i16_range || (ev.kind != OpKind.Imm)) { pass (raw op_bad_imm(bits)); }
+
+            string:ft_st = "";
+            string:fv_st = "";
+            bool:bad_s = false;
+            if (!(raw split_typed_value(vf[1i64], @ft_st, @fv_st, @bad_s))) { pass (raw op_bad_imm(bits)); }
+            if (!string_equals(ft_st, tf[1i64])) { pass (raw op_bad_imm(bits)); }
+            LlOperand:es = raw parse_val_for_type_depth(tf[1i64], fv_st, structs, depth_left - 1i32);
+            if (es.out_of_i16_range || (es.kind != OpKind.Imm) || (es.imm != 0i32) || string_equals(es.sym, "undef")) {
+                pass (raw op_bad_imm(bits));
+            }
+            pass LlOperand{ kind: OpKind.Imm, imm: ev.imm, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+        }
+        pass (raw op_bad_imm(bits));
+    }
+
+    // 2. Named 1-field wrapper struct `%StructName` (`bits > 0` already verified above)
+    if (raw str_starts(t, "%")) {
+        if (string_equals(v, "zeroinitializer")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+        }
+        if (string_equals(v, "undef") || string_equals(v, "poison")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "undef", bit_width: bits, out_of_i16_range: false };
+        }
+        if ((!(raw str_starts(v, "{"))) || (!(raw str_ends(v, "}")))) {
+            pass (raw op_bad_imm(bits));
+        }
+        string:elem_ty = raw single_field_wrapper_elem_ty(t, structs);
+        if (elem_ty.len == 0i64) { pass (raw op_bad_imm(-1i32)); }
+        List<string>:wf = raw ll_split_top_commas(raw trim_ascii(raw slice_safe(v, 1i64, v.len - 1i64)));
+        if (wf.count != 1i64) { pass (raw op_bad_imm(bits)); }
+        string:wft = "";
+        string:wfv = "";
+        bool:wbad = false;
+        if (!(raw split_typed_value(wf[0i64], @wft, @wfv, @wbad))) { pass (raw op_bad_imm(bits)); }
+        if (!string_equals(raw ll_norm_struct_name(wft), raw ll_norm_struct_name(elem_ty))) {
+            // Allow built-in token fallback width difference (`HBlankToken` `{ i32 80 }` when typedef was omitted)
+            if (!(string_equals(elem_ty, "i16") && string_equals(wft, "i32"))) {
+                pass (raw op_bad_imm(bits));
+            }
+        }
+        LlOperand:we = raw parse_val_for_type_depth(wft, wfv, structs, depth_left - 1i32);
+        if (we.out_of_i16_range || (we.kind != OpKind.Imm)) { pass (raw op_bad_imm(bits)); }
+        pass LlOperand{ kind: OpKind.Imm, imm: we.imm, sym: string_concat(we.sym, ""), bit_width: bits, out_of_i16_range: false };
+    }
+
+    // 3. Scalar `ptr`
+    if (string_equals(t, "ptr")) {
+        if (string_equals(v, "null") || string_equals(v, "zeroinitializer")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: 16i32, out_of_i16_range: false };
+        }
+        if (string_equals(v, "undef") || string_equals(v, "poison")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "undef", bit_width: 16i32, out_of_i16_range: false };
+        }
+        pass (raw op_bad_imm(16i32));
+    }
+
+    // 4. Scalar `i1`
+    if (string_equals(t, "i1")) {
+        if (string_equals(v, "true")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 1i32, sym: "status_ok", bit_width: 1i32, out_of_i16_range: false };
+        }
+        if (string_equals(v, "false") || string_equals(v, "zeroinitializer")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: 1i32, out_of_i16_range: false };
+        }
+        if (string_equals(v, "undef") || string_equals(v, "poison")) {
+            pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "undef", bit_width: 1i32, out_of_i16_range: false };
+        }
+        bool:b1_ok = false;
+        int64:b1_iv = raw parse_i64_dec_checked(v, @b1_ok);
+        if ((!b1_ok) || (b1_iv < -1i64) || (b1_iv > 1i64)) {
+            pass (raw op_bad_imm(1i32));
+        }
+        int32:b1_v = 0i32;
+        if (b1_iv != 0i64) { b1_v = 1i32; }
+        pass LlOperand{ kind: OpKind.Imm, imm: b1_v, sym: "status_ok", bit_width: 1i32, out_of_i16_range: false };
+    }
+
+    // 5. Scalar `i8`, `i16`, `i32`, `i64`
+    if (string_equals(v, "zeroinitializer")) {
+        pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "status_ok", bit_width: bits, out_of_i16_range: false };
+    }
+    if (string_equals(v, "undef") || string_equals(v, "poison")) {
+        pass LlOperand{ kind: OpKind.Imm, imm: 0i32, sym: "undef", bit_width: bits, out_of_i16_range: false };
+    }
+    bool:iok = false;
+    int64:iv = raw parse_i64_dec_checked(v, @iok);
+    bool:oor = (!iok) || (!(raw imm_fits_declared_bits(iv, bits)));
+    int32:iv32 = 100000i32;
+    if (!oor) { iv32 = iv =>! int32; }
+    pass LlOperand{ kind: OpKind.Imm, imm: iv32, sym: "status_ok", bit_width: bits, out_of_i16_range: oor };
+};
+
+pub func:parse_val_for_type = LlOperand(string:ty_raw, string:val_raw, List<NamedStructTy>->:structs) never fails {
+    pass (raw parse_val_for_type_depth(ty_raw, val_raw, structs, 8i32));
+};
+
+pub func:parse_operand_val = LlOperand(string:val_raw, int32:bits) never fails {
+    List<NamedStructTy>:empty = raw list_init::<NamedStructTy>(1i64);
+    string:ty = "i16";
+    if (bits < 0i32) { ty = "unknown"; }
+    if (bits == 0i32) { ty = "{ i32 }"; }
+    if (bits == 1i32) { ty = "i1"; }
+    if (bits == 8i32) { ty = "i8"; }
+    if (bits == 32i32) { ty = "i32"; }
+    if (bits == 64i32) { ty = "i64"; }
+    pass (raw parse_val_for_type(ty, val_raw, @empty));
+};
+
+pub func:parse_typed_operand_ctx = LlOperand(string:tv_raw, List<NamedStructTy>->:structs) never fails {
+    string:ty = "";
+    string:vl = "";
+    bool:bad_attr = false;
+    if (!(raw split_typed_value(tv_raw, @ty, @vl, @bad_attr))) {
+        int32:eb = -1i32;
+        if (ty.len > 0i64) { eb = raw ty_to_bits_ctx(ty, structs); }
+        pass (raw op_bad_imm(eb));
+    }
+    pass (raw parse_val_for_type(ty, vl, structs));
+};
+
+pub func:parse_typed_operand = LlOperand(string:tv_raw) never fails {
+    List<NamedStructTy>:empty = raw list_init::<NamedStructTy>(1i64);
+    pass (raw parse_typed_operand_ctx(tv_raw, @empty));
+};
+
+func:parse_cmp_pred = CmpPred(string:p) never fails {
+    if (string_equals(p, "eq"))  { pass CmpPred.Eq; }
+    if (string_equals(p, "ne"))  { pass CmpPred.Ne; }
+    if (string_equals(p, "ult")) { pass CmpPred.Ult; }
+    if (string_equals(p, "ule")) { pass CmpPred.Ule; }
+    if (string_equals(p, "ugt")) { pass CmpPred.Ugt; }
+    if (string_equals(p, "uge")) { pass CmpPred.Uge; }
+    if (string_equals(p, "slt")) { pass CmpPred.Slt; }
+    if (string_equals(p, "sle")) { pass CmpPred.Sle; }
+    if (string_equals(p, "sgt")) { pass CmpPred.Sgt; }
+    pass CmpPred.Sge;
+};
+
+func:make_base_instr = LlInstr(LlOp:op, string:dst, int32:bits, string:raw_ln) never fails {
+    pass LlInstr{
+        op: op,
+        dst: string_concat(dst, ""),
+        dst_bits: bits,
+        pred: CmpPred.Eq,
+        a: raw op_none(),
+        b: raw op_none(),
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(4i64),
+        phi_in: raw list_init::<PhiIncoming>(4i64),
+        sw_arms: raw list_init::<SwitchArm>(4i64),
+        raw_line: string_concat(raw_ln, ""),
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+};
+
+func:strip_dbg_suffix = string(string:s, List<DbgLocEntry>->:locs, int32->:out_ln, int32->:out_cl) never fails {
+    int64:dp = raw find_sub_from(s, ", !dbg !", 0i64);
+    if (dp < 0i64) { pass string_concat(s, ""); }
+    string:id_txt = raw trim_ascii(raw slice_safe(s, dp + 8i64, s.len));
+    int64:cm = raw find_byte_from(id_txt, 44u8, 0i64);
+    if (cm >= 0i64) { id_txt = raw slice_safe(id_txt, 0i64, cm); }
+    int32:md = (raw parse_i64_dec(id_txt, -1i64)) =>! int32;
+    if (md >= 0i32) {
+        int64:i = 0i64;
+        while (i < locs.count) decreases (locs.count - i) {
+            if ((<-locs)[i].md_id == md) {
+                <-out_ln = (<-locs)[i].line;
+                <-out_cl = (<-locs)[i].col;
+                break;
+            }
+            i = i + 1i64;
+        }
+    }
+    pass (raw trim_ascii(raw slice_safe(s, 0i64, dp)));
+};
+
+func:strip_opcode_flags = string(string:after_op) never fails {
+    string:r = raw trim_ascii(after_op);
+    bool:keep_stripping = true;
+    int32:guard = 8i32;
+    while (keep_stripping && (guard > 0i32)) decreases guard {
+        guard = guard - 1i32;
+        keep_stripping = false;
+        if (raw str_starts(r, "nuw "))      { r = raw trim_ascii(raw slice_safe(r, 4i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "nsw "))      { r = raw trim_ascii(raw slice_safe(r, 4i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "exact "))    { r = raw trim_ascii(raw slice_safe(r, 6i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "disjoint ")) { r = raw trim_ascii(raw slice_safe(r, 9i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "inbounds ")) { r = raw trim_ascii(raw slice_safe(r, 9i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "nneg "))     { r = raw trim_ascii(raw slice_safe(r, 5i64, r.len)); keep_stripping = true; }
+        if (raw str_starts(r, "samesign ")) { r = raw trim_ascii(raw slice_safe(r, 9i64, r.len)); keep_stripping = true; }
+    }
+    pass r;
+};
+
+func:parse_binop = LlInstr(LlOp:op, string:dst, string:rest, List<NamedStructTy>->:structs, string:raw_ln) never fails {
+    string:clean = raw strip_opcode_flags(rest);
+    List<string>:parts = raw ll_split_top_commas(clean);
+    if (parts.count != 2i64) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, 0i32, raw_ln));
+    }
+    string:aty = "";
+    string:avl = "";
+    bool:bad_attr = false;
+    if (!(raw split_typed_value(parts[0i64], @aty, @avl, @bad_attr))) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+    LlOperand:oa = raw parse_val_for_type(aty, avl, structs);
+    if (oa.bit_width <= 0i32) {
+        LlInstr:bad = raw make_base_instr(LlOp.Unsupported, dst, oa.bit_width, raw_ln);
+        if (oa.bit_width == -2i32) { bad.callee = "SIMD_VECTOR"; }
+        if (oa.bit_width == -3i32) { bad.callee = "FLOAT_OP"; }
+        pass bad;
+    }
+    LlOperand:ob = raw parse_val_for_type(aty, parts[1i64], structs);
+    LlInstr:ins = raw make_base_instr(op, dst, oa.bit_width, raw_ln);
+    ins.a = move(oa);
+    ins.b = move(ob);
+    pass ins;
+};
+
+// Finds the index of the balanced `')'` matching `'('` at `lp` (ignoring quotes), or `-1` if unbalanced.
+func:find_matching_rparen = int64(string:s, int64:lp) never fails {
+    if (lp < 0i64) { pass -1i64; }
+    fixed uint8[]:b = string_bytes(s);
+    if ((lp >= b.len) || (b[lp] != 40u8)) { pass -1i64; }
+    int32:dep = 0i32;
+    bool:in_q = false;
+    int64:i = lp;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 34u8) {
+            in_q = !in_q;
+        } else {
+            if (!in_q) {
+                if (c == 40u8) { dep = dep + 1i32; }
+                if (c == 41u8) {
+                    dep = dep - 1i32;
+                    if (dep == 0i32) { pass i; }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// Finds the opening `'('` of a function symbol `@name(...)` or `@"quoted(name)"(...)` starting from `at_pos`.
+func:find_fn_open_paren = int64(string:s, int64:at_pos) never fails {
+    if (at_pos < 0i64) { pass -1i64; }
+    fixed uint8[]:b = string_bytes(s);
+    bool:in_q = false;
+    int64:i = at_pos;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 34u8) {
+            in_q = !in_q;
+        } else {
+            if ((!in_q) && (b[i] == 40u8)) {
+                pass i;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+func:parse_call_instr = LlInstr(string:dst, string:rhs_in, List<NamedStructTy>->:structs, string:raw_ln) never fails {
+    string:rhs = raw trim_ascii(rhs_in);
+    if (raw str_starts(rhs, "tail "))     { rhs = raw trim_ascii(raw slice_safe(rhs, 5i64, rhs.len)); }
+    if (raw str_starts(rhs, "musttail ")) { rhs = raw trim_ascii(raw slice_safe(rhs, 9i64, rhs.len)); }
+    if (raw str_starts(rhs, "notail "))   { rhs = raw trim_ascii(raw slice_safe(rhs, 7i64, rhs.len)); }
+    if (raw str_starts(rhs, "call "))     { rhs = raw trim_ascii(raw slice_safe(rhs, 5i64, rhs.len)); }
+
+    int64:at_pos = raw find_byte_from(rhs, 64u8, 0i64); // '@'
+    if (at_pos < 0i64) {
+        LlInstr:bad = raw make_base_instr(LlOp.Unsupported, dst, 0i32, raw_ln);
+        bad.callee = "INDIRECT_CALL";
+        pass bad;
+    }
+    string:ret_prefix = raw trim_ascii(raw slice_safe(rhs, 0i64, at_pos));
+    string:ret_ty = string_concat(ret_prefix, "");
+    List<string>:rpw = raw ll_split_words(ret_prefix);
+    if (rpw.count > 1i64) {
+        if ((raw str_ends(ret_prefix, "}")) || (raw str_ends(ret_prefix, ">"))) {
+            int64:rlc = raw find_byte_from(ret_prefix, 123u8, 0i64);
+            if (rlc < 0i64) { rlc = raw find_byte_from(ret_prefix, 60u8, 0i64); }
+            if (rlc >= 0i64) { ret_ty = raw trim_ascii(raw slice_safe(ret_prefix, rlc, ret_prefix.len)); }
+        } else {
+            ret_ty = string_concat(rpw[rpw.count - 1i64], "");
+        }
+    }
+
+    int64:lp = raw find_fn_open_paren(rhs, at_pos);
+    int64:rp = raw find_matching_rparen(rhs, lp);
+    if ((lp < 0i64) || (rp < 0i64)) {
+        LlInstr:bad_par = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+        bad_par.callee = "MALFORMED_CALL";
+        pass bad_par;
+    }
+
+    string:callee_sym = raw trim_ascii(raw slice_safe(rhs, at_pos, lp));
+    string:args_txt = raw trim_ascii(raw slice_safe(rhs, lp + 1i64, rp));
+    int32:rbits = raw ty_to_bits_ctx(ret_ty, structs);
+    LlInstr:ins = raw make_base_instr(LlOp.Call, dst, rbits, raw_ln);
+    ins.callee = move(callee_sym);
+    if (args_txt.len > 0i64) {
+        List<string>:ap = raw ll_split_top_commas(args_txt);
+        int64:i = 0i64;
+        while (i < ap.count) decreases (ap.count - i) {
+            drop list_push(@(ins.call_args), raw parse_typed_operand_ctx(ap[i], structs));
+            i = i + 1i64;
+        }
+    }
+    pass ins;
+};
+
+func:make_bad_gep = LlInstr(string:dst, string:reason, string:raw_ln) never fails {
+    LlInstr:bad = raw make_base_instr(LlOp.Unsupported, dst, 0i32, raw_ln);
+    bad.callee = string_concat(reason, "");
+    pass bad;
+};
+
+// Multi-index GEP parser walking EVERY index `parts[2 .. parts.count - 1]` step-by-step across `[N x T]`,
+// `%NamedStruct`, and `{ T0, ... }` / `<{ T0, ... }>`.
+func:parse_gep_instr = LlInstr(string:dst, string:rest, List<NamedStructTy>->:structs, string:raw_ln) never fails {
+    string:clean = raw strip_opcode_flags(rest);
+    List<string>:parts = raw ll_split_top_commas(clean);
+    if (parts.count < 3i64) {
+        pass (raw make_bad_gep(dst, "GEP_TOO_FEW_OPERANDS", raw_ln));
+    }
+    string:base_ty = raw trim_ascii(parts[0i64]);
+    if (raw ll_type_contains_ptr(base_ty, structs)) {
+        pass (raw make_bad_gep(dst, "GEP_PTR_FIELD_STRUCT", raw_ln));
+    }
+    int32:base_sz = raw ll_type_byte_size(base_ty, structs);
+    if ((base_sz <= 0i32) || (base_sz > 65536i32)) {
+        pass (raw make_bad_gep(dst, "GEP_UNSUPPORTED_BASE_TYPE", raw_ln));
+    }
+
+    LlOperand:base_ptr = raw parse_typed_operand_ctx(parts[1i64], structs);
+    LlOperand:idx0 = raw parse_typed_operand_ctx(parts[2i64], structs);
+    if ((idx0.bit_width <= 0i32) || idx0.out_of_i16_range) {
+        pass (raw make_bad_gep(dst, "GEP_BAD_INDEX", raw_ln));
+    }
+
+    bool:base_is_struct = (raw str_starts(base_ty, "%")) || (raw str_starts(base_ty, "{")) || (raw str_starts(base_ty, "<{"));
+    bool:base_is_arr    = (raw str_starts(base_ty, "[")) && (raw str_ends(base_ty, "]"));
+    if (base_is_struct && (idx0.kind != OpKind.Imm)) {
+        pass (raw make_bad_gep(dst, "GEP_VAR_STRUCT_FIRST_INDEX", raw_ln));
+    }
+
+    int64:const_off = 0i64;
+    bool:has_dyn = false;
+    LlOperand:dyn_op = raw op_none();
+    int32:dyn_scale = 1i32;
+    int32:dyn_container_sz = base_sz;
+    bool:dyn_bounded_arr = false;
+
+    if (idx0.kind == OpKind.Imm) {
+        const_off = (idx0.imm => int64) * (base_sz => int64);
+    } else {
+        has_dyn = true;
+        dyn_op = move(idx0);
+        dyn_scale = base_sz;
+    }
+
+    string:cur_ty = string_concat(base_ty, "");
+    int64:k = 3i64;
+    while (k < parts.count) decreases (parts.count - k) {
+        LlOperand:ik = raw parse_typed_operand_ctx(parts[k], structs);
+        if ((ik.bit_width <= 0i32) || ik.out_of_i16_range) {
+            pass (raw make_bad_gep(dst, "GEP_BAD_INDEX", raw_ln));
+        }
+
+        if ((raw str_starts(cur_ty, "[")) && (raw str_ends(cur_ty, "]"))) {
+            int32:arr_bytes = raw ll_type_byte_size(cur_ty, structs);
+            string:ainner = raw trim_ascii(raw slice_safe(cur_ty, 1i64, cur_ty.len - 1i64));
+            int64:xp = raw find_sub_from(ainner, " x ", 0i64);
+            if ((xp <= 0i64) || (arr_bytes <= 0i32)) {
+                pass (raw make_bad_gep(dst, "GEP_BAD_ARRAY_TYPE", raw_ln));
+            }
+            string:elem_ty = raw trim_ascii(raw slice_safe(ainner, xp + 3i64, ainner.len));
+            int32:elem_sz = raw ll_type_byte_size(elem_ty, structs);
+            if ((elem_sz <= 0i32) || (elem_sz > 65536i32)) {
+                pass (raw make_bad_gep(dst, "GEP_BAD_ELEM_TYPE", raw_ln));
+            }
+            if (ik.kind == OpKind.Imm) {
+                const_off = const_off + ((ik.imm => int64) * (elem_sz => int64));
+            } else {
+                if (has_dyn) {
+                    pass (raw make_bad_gep(dst, "GEP_MULTI_DYNAMIC_INDEX", raw_ln));
+                }
+                has_dyn = true;
+                dyn_op = move(ik);
+                dyn_scale = elem_sz;
+                dyn_container_sz = arr_bytes;
+                dyn_bounded_arr = true;
+            }
+            cur_ty = move(elem_ty);
+        } else {
+            if (raw str_starts(cur_ty, "%")) {
+                if (ik.kind != OpKind.Imm) {
+                    pass (raw make_bad_gep(dst, "GEP_NONCONST_STRUCT_FIELD", raw_ln));
+                }
+                string:norm_st = raw ll_norm_struct_name(cur_ty);
+                bool:found_st = false;
+                int64:si = 0i64;
+                while (si < structs.count) decreases (structs.count - si) {
+                    if (string_equals((<-structs)[si].name, norm_st)) {
+                        found_st = true;
+                        if ((<-structs)[si].has_ptr_field || (<-structs)[si].has_unknown_field || ((<-structs)[si].byte_size < 0i32)) {
+                            pass (raw make_bad_gep(dst, "GEP_PTR_FIELD_STRUCT", raw_ln));
+                        }
+                        if ((ik.imm < 0i32) || ((ik.imm => int64) >= (<-structs)[si].field_offsets.count) || ((ik.imm => int64) >= (<-structs)[si].field_types.count)) {
+                            pass (raw make_bad_gep(dst, "GEP_STRUCT_FIELD_OOB", raw_ln));
+                        }
+                        int32:foff = raw list_get(@((<-structs)[si].field_offsets), ik.imm => int64);
+                        const_off = const_off + (foff => int64);
+                        cur_ty = string_concat((<-structs)[si].field_types[ik.imm => int64], "");
+                        break;
+                    }
+                    si = si + 1i64;
+                }
+                if (!found_st) {
+                    pass (raw make_bad_gep(dst, "GEP_UNKNOWN_STRUCT", raw_ln));
+                }
+            } else {
+                bool:is_packed_anon = (raw str_starts(cur_ty, "<{")) && (raw str_ends(cur_ty, "}>"));
+                bool:is_anon = is_packed_anon || ((raw str_starts(cur_ty, "{")) && (raw str_ends(cur_ty, "}")));
+                if (is_anon) {
+                    if (ik.kind != OpKind.Imm) {
+                        pass (raw make_bad_gep(dst, "GEP_NONCONST_STRUCT_FIELD", raw_ln));
+                    }
+                    string:sinner = "";
+                    if (is_packed_anon) {
+                        sinner = raw trim_ascii(raw slice_safe(cur_ty, 2i64, cur_ty.len - 2i64));
+                    } else {
+                        sinner = raw trim_ascii(raw slice_safe(cur_ty, 1i64, cur_ty.len - 1i64));
+                    }
+                    List<string>:afields = raw ll_split_top_commas(sinner);
+                    if ((ik.imm < 0i32) || ((ik.imm => int64) >= afields.count)) {
+                        pass (raw make_bad_gep(dst, "GEP_STRUCT_FIELD_OOB", raw_ln));
+                    }
+                    int32:acur = 0i32;
+                    int64:fi = 0i64;
+                    int64:target_fi = ik.imm => int64;
+                    while (fi <= target_fi) decreases (target_fi + 1i64 - fi) {
+                        int32:fal = 1i32;
+                        if (!is_packed_anon) {
+                            fal = raw ll_type_abi_align(afields[fi], structs);
+                            acur = raw align_up_i32(acur, fal);
+                        }
+                        if (fi == target_fi) {
+                            const_off = const_off + (acur => int64);
+                            cur_ty = raw trim_ascii(afields[fi]);
+                        } else {
+                            int32:fsz = raw ll_type_byte_size(afields[fi], structs);
+                            if (fsz < 0i32) { pass (raw make_bad_gep(dst, "GEP_BAD_ELEM_TYPE", raw_ln)); }
+                            acur = acur + fsz;
+                        }
+                        fi = fi + 1i64;
+                    }
+                } else {
+                    pass (raw make_bad_gep(dst, "GEP_INDEX_PAST_SCALAR", raw_ln));
+                }
+            }
+        }
+        k = k + 1i64;
+    }
+
+    if ((const_off < -32768i64) || (const_off > 65535i64)) {
+        pass (raw make_bad_gep(dst, "GEP_CONST_OFFSET_OOB", raw_ln));
+    }
+    if (has_dyn && ((dyn_scale <= 0i32) || (dyn_scale > 32767i32))) {
+        pass (raw make_bad_gep(dst, "GEP_STRIDE_OOB", raw_ln));
+    }
+
+    LlInstr:ins = raw make_base_instr(LlOp.Gep, dst, 16i32, raw_ln);
+    ins.a = move(base_ptr);
+    ins.gep_const_off = const_off =>! int32;
+    ins.gep_idx_scale = dyn_scale;
+    if (has_dyn) {
+        ins.b = move(dyn_op);
+        if (dyn_bounded_arr) {
+            ins.c = raw op_imm(1i32, 1i32);
+            ins.alloca_bytes = dyn_container_sz;
+        } else {
+            ins.alloca_bytes = base_sz;
+        }
+    } else {
+        ins.alloca_bytes = base_sz;
+        if (parts.count >= 4i64) {
+            if (base_is_arr) { ins.c = raw op_imm(1i32, 1i32); }
+            if (base_is_struct) { ins.c = raw op_imm(2i32, 1i32); }
+        }
+    }
+    pass ins;
+};
+
+func:parse_insertvalue_instr = LlInstr(
+    string:dst,
+    string:rest,
+    List<NamedStructTy>->:structs,
+    string:raw_ln
+) never fails {
+    List<string>:ivp = raw ll_split_top_commas(rest);
+    // `A4`: Require exact single index (`ivp.count == 3`) and checked integer parse!
+    if (ivp.count != 3i64) {
+        LlInstr:bad_cnt = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+        bad_cnt.callee = "AGG_MULTI_OR_BAD_INDEX";
+        pass bad_cnt;
+    }
+    bool:iok = false;
+    int64:idx64 = raw parse_i64_dec_checked(ivp[2i64], @iok);
+    if ((!iok) || (idx64 < 0i64) || (idx64 > 1i64)) {
+        LlInstr:bad_idx = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+        bad_idx.callee = "AGG_MULTI_OR_BAD_INDEX";
+        pass bad_idx;
+    }
+    int32:fidx = idx64 =>! int32;
+
+    string:agg_ty = "";
+    string:agg_vl = "";
+    bool:bad_a = false;
+    if (!(raw split_typed_value(ivp[0i64], @agg_ty, @agg_vl, @bad_a))) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+    LlOperand:agg = raw parse_val_for_type(agg_ty, agg_vl, structs);
+    LlOperand:elt = raw parse_typed_operand_ctx(ivp[1i64], structs);
+    if ((agg.bit_width < 0i32) || (elt.bit_width <= 0i32)) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+
+    // Classify `<AggTy>` into:
+    //   1. `{ i32 }` (status-only 1-field NIL tuple): only `fidx == 0` valid; remap to `gep_const_off = 1` (status-slot write!)
+    //   2. `{ ValTy, i32 }` / `{ ValTy, i1 }`: `fidx` in `0..1` (`0` = payload, `1` = status/overflow)
+    //   3. 1-field wrapper (`%WrapperStruct` or `{ ValTy }`): only `fidx == 0` valid (`alloca_bytes = 1` marks status-free wrapper)
+    if ((raw str_starts(agg_ty, "{")) && (raw str_ends(agg_ty, "}"))) {
+        List<string>:af = raw ll_split_top_commas(raw trim_ascii(raw slice_safe(agg_ty, 1i64, agg_ty.len - 1i64)));
+        if (af.count == 1i64) {
+            if (fidx != 0i32) {
+                LlInstr:bad_oob1 = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+                bad_oob1.callee = "AGG_MULTI_OR_BAD_INDEX";
+                pass bad_oob1;
+            }
+            if (string_equals(af[0i64], "i32")) {
+                LlInstr:iv_st = raw make_base_instr(LlOp.InsertValue, dst, 0i32, raw_ln);
+                iv_st.a = move(agg);
+                iv_st.b = move(elt);
+                iv_st.gep_const_off = 1i32; // Marks status-slot write for `A2`
+                pass iv_st;
+            }
+            LlInstr:iv_w1 = raw make_base_instr(LlOp.InsertValue, dst, agg.bit_width, raw_ln);
+            iv_w1.a = move(agg);
+            iv_w1.b = move(elt);
+            iv_w1.gep_const_off = 0i32;
+            iv_w1.alloca_bytes = 1i32;
+            pass iv_w1;
+        }
+        if ((af.count == 2i64) && (string_equals(af[1i64], "i32") || string_equals(af[1i64], "i1"))) {
+            LlInstr:iv_tup = raw make_base_instr(LlOp.InsertValue, dst, agg.bit_width, raw_ln);
+            iv_tup.a = move(agg);
+            iv_tup.b = move(elt);
+            iv_tup.gep_const_off = fidx;
+            if (string_equals(af[1i64], "i1")) { iv_tup.alloca_bytes = 2i32; }
+            pass iv_tup;
+        }
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+
+    if (raw str_starts(agg_ty, "%")) {
+        if (fidx != 0i32) {
+            LlInstr:bad_oob2 = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+            bad_oob2.callee = "AGG_MULTI_OR_BAD_INDEX";
+            pass bad_oob2;
+        }
+        LlInstr:iv_st1 = raw make_base_instr(LlOp.InsertValue, dst, agg.bit_width, raw_ln);
+        iv_st1.a = move(agg);
+        iv_st1.b = move(elt);
+        iv_st1.gep_const_off = 0i32;
+        iv_st1.alloca_bytes = 1i32;
+        pass iv_st1;
+    }
+
+    pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+};
+
+func:parse_extractvalue_instr = LlInstr(
+    string:dst,
+    string:rest,
+    List<NamedStructTy>->:structs,
+    string:raw_ln
+) never fails {
+    List<string>:evp = raw ll_split_top_commas(rest);
+    // `A4`: Require exact single index (`evp.count == 2`) and checked integer parse!
+    if (evp.count != 2i64) {
+        LlInstr:bad_cnt = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+        bad_cnt.callee = "AGG_MULTI_OR_BAD_INDEX";
+        pass bad_cnt;
+    }
+    bool:iok = false;
+    int64:idx64 = raw parse_i64_dec_checked(evp[1i64], @iok);
+    if ((!iok) || (idx64 < 0i64) || (idx64 > 1i64)) {
+        LlInstr:bad_idx = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+        bad_idx.callee = "AGG_MULTI_OR_BAD_INDEX";
+        pass bad_idx;
+    }
+    int32:efidx = idx64 =>! int32;
+
+    string:agg_ty = "";
+    string:agg_vl = "";
+    bool:bad_a = false;
+    if (!(raw split_typed_value(evp[0i64], @agg_ty, @agg_vl, @bad_a))) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+    LlOperand:eagg = raw parse_val_for_type(agg_ty, agg_vl, structs);
+    if (eagg.bit_width < 0i32) {
+        pass (raw make_base_instr(LlOp.Unsupported, dst, eagg.bit_width, raw_ln));
+    }
+
+    if ((raw str_starts(agg_ty, "{")) && (raw str_ends(agg_ty, "}"))) {
+        List<string>:af = raw ll_split_top_commas(raw trim_ascii(raw slice_safe(agg_ty, 1i64, agg_ty.len - 1i64)));
+        if (af.count == 1i64) {
+            if (efidx != 0i32) {
+                LlInstr:bad_oob1 = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+                bad_oob1.callee = "AGG_MULTI_OR_BAD_INDEX";
+                pass bad_oob1;
+            }
+            if (string_equals(af[0i64], "i32")) {
+                // Extracting slot `0` of `{ i32 }` reads the `i32` status slot (`gep_const_off = 1` for `A2`)!
+                LlInstr:ev_st = raw make_base_instr(LlOp.ExtractValue, dst, 32i32, raw_ln);
+                ev_st.a = move(eagg);
+                ev_st.gep_const_off = 1i32;
+                pass ev_st;
+            }
+            LlInstr:ev_w1 = raw make_base_instr(LlOp.ExtractValue, dst, eagg.bit_width, raw_ln);
+            ev_w1.a = move(eagg);
+            ev_w1.gep_const_off = 0i32;
+            ev_w1.alloca_bytes = 1i32;
+            pass ev_w1;
+        }
+        if ((af.count == 2i64) && (string_equals(af[1i64], "i32") || string_equals(af[1i64], "i1"))) {
+            int32:ebits = raw ty_to_bits_ctx(af[efidx => int64], structs);
+            if (ebits <= 0i32) {
+                pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+            }
+            LlInstr:ev_tup = raw make_base_instr(LlOp.ExtractValue, dst, ebits, raw_ln);
+            ev_tup.a = move(eagg);
+            ev_tup.gep_const_off = efidx;
+            if (string_equals(af[1i64], "i1")) { ev_tup.alloca_bytes = 2i32; }
+            pass ev_tup;
+        }
+        pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+    }
+
+    if (raw str_starts(agg_ty, "%")) {
+        if (efidx != 0i32) {
+            LlInstr:bad_oob2 = raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln);
+            bad_oob2.callee = "AGG_MULTI_OR_BAD_INDEX";
+            pass bad_oob2;
+        }
+        LlInstr:ev_st1 = raw make_base_instr(LlOp.ExtractValue, dst, eagg.bit_width, raw_ln);
+        ev_st1.a = move(eagg);
+        ev_st1.gep_const_off = 0i32;
+        ev_st1.alloca_bytes = 1i32;
+        pass ev_st1;
+    }
+
+    pass (raw make_base_instr(LlOp.Unsupported, dst, -1i32, raw_ln));
+};
+
+func:parse_single_instr = LlInstr(
+    string:line_in,
+    List<NamedStructTy>->:structs,
+    List<DbgLocEntry>->:locs
+) never fails {
+    int32:dln = 1i32;
+    int32:dcl = 1i32;
+    string:line = raw strip_dbg_suffix(line_in, locs, @dln, @dcl);
+
+    string:dst = "";
+    string:rhs = string_concat(line, "");
+    if (raw str_starts(line, "%")) {
+        int64:eq = raw find_sub_from(line, " = ", 0i64);
+        if (eq > 0i64) {
+            dst = raw trim_ascii(raw slice_safe(line, 0i64, eq));
+            rhs = raw trim_ascii(raw slice_safe(line, eq + 3i64, line.len));
+        }
+    }
+
+    LlInstr:ins = raw make_base_instr(LlOp.Unsupported, dst, 0i32, line);
+
+    if (raw str_starts(rhs, "add "))  { ins = raw parse_binop(LlOp.Add,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "sub "))  { ins = raw parse_binop(LlOp.Sub,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "mul "))  { ins = raw parse_binop(LlOp.Mul,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "udiv ")) { ins = raw parse_binop(LlOp.UDiv, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "sdiv ")) { ins = raw parse_binop(LlOp.SDiv, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "urem ")) { ins = raw parse_binop(LlOp.URem, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "srem ")) { ins = raw parse_binop(LlOp.SRem, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "and "))  { ins = raw parse_binop(LlOp.And,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "or "))   { ins = raw parse_binop(LlOp.Or,   dst, raw slice_safe(rhs, 3i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "xor "))  { ins = raw parse_binop(LlOp.Xor,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "shl "))  { ins = raw parse_binop(LlOp.Shl,  dst, raw slice_safe(rhs, 4i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "lshr ")) { ins = raw parse_binop(LlOp.LShr, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "ashr ")) { ins = raw parse_binop(LlOp.AShr, dst, raw slice_safe(rhs, 5i64, rhs.len), structs, line); }
+    else { if (raw str_starts(rhs, "icmp ")) {
+        string:cr = raw strip_opcode_flags(raw slice_safe(rhs, 5i64, rhs.len));
+        int64:sp = raw find_byte_from(cr, 32u8, 0i64);
+        string:pstr = raw slice_safe(cr, 0i64, sp);
+        string:ops_txt = raw trim_ascii(raw slice_safe(cr, sp + 1i64, cr.len));
+        List<string>:cparts = raw ll_split_top_commas(ops_txt);
+        if (cparts.count == 2i64) {
+            string:cty = "";
+            string:cvl = "";
+            bool:cbad = false;
+            if (raw split_typed_value(cparts[0i64], @cty, @cvl, @cbad)) {
+                LlOperand:ca = raw parse_val_for_type(cty, cvl, structs);
+                if (ca.bit_width <= 0i32) {
+                    ins = raw make_base_instr(LlOp.Unsupported, dst, ca.bit_width, line);
+                    if (ca.bit_width == -2i32) { ins.callee = "SIMD_VECTOR"; }
+                } else {
+                    LlOperand:cb = raw parse_val_for_type(cty, cparts[1i64], structs);
+                    ins = raw make_base_instr(LlOp.ICmp, dst, 1i32, line);
+                    ins.pred = raw parse_cmp_pred(pstr);
+                    ins.a = move(ca);
+                    ins.b = move(cb);
+                }
+            }
+        }
+    }
+    else { if ((raw str_starts(rhs, "trunc ")) || (raw str_starts(rhs, "zext ")) || (raw str_starts(rhs, "sext ")) || (raw str_starts(rhs, "bitcast ")) || (raw str_starts(rhs, "ptrtoint ")) || (raw str_starts(rhs, "inttoptr "))) {
+        LlOp:cop = LlOp.Move;
+        int64:klen = 5i64;
+        if (raw str_starts(rhs, "trunc "))    { cop = LlOp.Trunc; klen = 6i64; }
+        if (raw str_starts(rhs, "zext "))     { cop = LlOp.ZExt;  klen = 5i64; }
+        if (raw str_starts(rhs, "sext "))     { cop = LlOp.SExt;  klen = 5i64; }
+        if (raw str_starts(rhs, "bitcast "))  { cop = LlOp.Move;  klen = 8i64; }
+        if (raw str_starts(rhs, "ptrtoint ")) { cop = LlOp.Move;  klen = 9i64; }
+        if (raw str_starts(rhs, "inttoptr ")) { cop = LlOp.Move;  klen = 9i64; }
+        string:crest = raw strip_opcode_flags(raw slice_safe(rhs, klen, rhs.len));
+        int64:top = raw find_sub_from(crest, " to ", 0i64);
+        string:src_tv = raw slice_safe(crest, 0i64, top);
+        string:dst_ty = raw slice_safe(crest, top + 4i64, crest.len);
+        int32:dbits = raw ty_to_bits_ctx(dst_ty, structs);
+        LlOperand:src_op = raw parse_typed_operand_ctx(src_tv, structs);
+        if ((dbits <= 0i32) || (src_op.bit_width <= 0i32)) {
+            ins = raw make_base_instr(LlOp.Unsupported, dst, -1i32, line);
+            if ((dbits == -2i32) || (src_op.bit_width == -2i32)) { ins.callee = "SIMD_VECTOR"; }
+            if ((dbits == -3i32) || (src_op.bit_width == -3i32)) { ins.callee = "FLOAT_OP"; }
+        } else {
+            ins = raw make_base_instr(cop, dst, dbits, line);
+            ins.a = move(src_op);
+        }
+    }
+    else { if (raw str_starts(rhs, "select ")) {
+        List<string>:sparts = raw ll_split_top_commas(raw slice_safe(rhs, 7i64, rhs.len));
+        if (sparts.count == 3i64) {
+            LlOperand:sc = raw parse_typed_operand_ctx(sparts[0i64], structs);
+            LlOperand:st = raw parse_typed_operand_ctx(sparts[1i64], structs);
+            LlOperand:sf = raw parse_typed_operand_ctx(sparts[2i64], structs);
+            if ((sc.bit_width <= 0i32) || (st.bit_width < 0i32) || (sf.bit_width < 0i32)) {
+                ins = raw make_base_instr(LlOp.Unsupported, dst, -1i32, line);
+                if ((sc.bit_width == -2i32) || (st.bit_width == -2i32)) { ins.callee = "SIMD_VECTOR"; }
+            } else {
+                ins = raw make_base_instr(LlOp.Select, dst, st.bit_width, line);
+                ins.a = move(sc);
+                ins.b = move(st);
+                ins.c = move(sf);
+            }
+        }
+    }
+    else { if (raw str_starts(rhs, "phi ")) {
+        string:prest = raw strip_opcode_flags(raw slice_safe(rhs, 4i64, rhs.len));
+        int64:lb0 = raw find_byte_from(prest, 91u8, 0i64); // '['
+        string:pty = raw trim_ascii(raw slice_safe(prest, 0i64, lb0));
+        int32:pbits = raw ty_to_bits_ctx(pty, structs);
+        if (pbits < 0i32) {
+            ins = raw make_base_instr(LlOp.Unsupported, dst, pbits, line);
+            if (pbits == -2i32) { ins.callee = "SIMD_VECTOR"; }
+            if (pbits == -3i32) { ins.callee = "FLOAT_OP"; }
+        } else {
+            ins = raw make_base_instr(LlOp.Phi, dst, pbits, line);
+            int64:pos = lb0;
+            bool:bad_phi = false;
+            while (pos >= 0i64) decreases (prest.len + 1i64 - pos) {
+                int64:rb = -1i64;
+                fixed uint8[]:prb = string_bytes(prest);
+                int32:bdep = 0i32;
+                int64:pk = pos;
+                while (pk < prb.len) decreases (prb.len - pk) {
+                    if (prb[pk] == 91u8) { bdep = bdep + 1i32; }
+                    if (prb[pk] == 93u8) {
+                        bdep = bdep - 1i32;
+                        if (bdep == 0i32) { rb = pk; break; }
+                    }
+                    pk = pk + 1i64;
+                }
+                if (rb < 0i64) { bad_phi = true; break; }
+                string:pair_txt = raw slice_safe(prest, pos + 1i64, rb);
+                List<string>:pp = raw ll_split_top_commas(pair_txt);
+                if (pp.count != 2i64) {
+                    bad_phi = true;
+                    break;
+                }
+                LlOperand:pv = raw parse_val_for_type(pty, pp[0i64], structs);
+                string:pbb = raw trim_ascii(pp[1i64]);
+                if (raw str_starts(pbb, "%")) { pbb = raw slice_safe(pbb, 1i64, pbb.len); }
+                drop list_push(@(ins.phi_in), PhiIncoming{ val: move(pv), pred_bb: move(pbb) });
+                pos = raw find_byte_from(prest, 91u8, rb + 1i64);
+            }
+            if (bad_phi || (ins.phi_in.count == 0i64)) {
+                ins = raw make_base_instr(LlOp.Unsupported, dst, -1i32, line);
+            }
+        }
+    }
+    else { if (raw str_starts(rhs, "alloca ")) {
+        List<string>:aparts = raw ll_split_top_commas(raw slice_safe(rhs, 7i64, rhs.len));
+        string:aty = raw trim_ascii(aparts[0i64]);
+        int32:asz = raw ll_type_byte_size(aty, structs);
+        if ((asz <= 0i32) || (asz > 8192i32) || (raw ll_type_contains_ptr(aty, structs))) {
+            ins = raw make_base_instr(LlOp.Unsupported, dst, -1i32, line);
+            ins.callee = "ALLOCA_UNSUPPORTED_OR_PTR_TYPE";
+        } else {
+            ins = raw make_base_instr(LlOp.Alloca, dst, 16i32, line);
+            ins.alloca_bytes = asz;
+        }
+    }
+    else { if (raw str_starts(rhs, "getelementptr ")) {
+        ins = raw parse_gep_instr(dst, raw slice_safe(rhs, 14i64, rhs.len), structs, line);
+    }
+    else { if (raw str_starts(rhs, "load ")) {
+        string:lrest = raw slice_safe(rhs, 5i64, rhs.len);
+        if (raw str_starts(lrest, "volatile ")) { lrest = raw slice_safe(lrest, 9i64, lrest.len); }
+        List<string>:lparts = raw ll_split_top_commas(lrest);
+        string:lty = raw trim_ascii(lparts[0i64]);
+        int32:lbits = raw ty_to_bits_ctx(lty, structs);
+        if ((lbits <= 0i32) || (lparts.count < 2i64)) {
+            ins = raw make_base_instr(LlOp.Unsupported, dst, lbits, line);
+            if (lbits == -2i32) { ins.callee = "SIMD_VECTOR"; }
+            if (lbits == -3i32) { ins.callee = "FLOAT_OP"; }
+        } else {
+            ins = raw make_base_instr(LlOp.Load, dst, lbits, line);
+            ins.a = raw parse_typed_operand_ctx(lparts[1i64], structs);
+        }
+    }
+    else { if (raw str_starts(rhs, "store ")) {
+        string:srest = raw slice_safe(rhs, 6i64, rhs.len);
+        if (raw str_starts(srest, "volatile ")) { srest = raw slice_safe(srest, 9i64, srest.len); }
+        List<string>:stparts = raw ll_split_top_commas(srest);
+        if (stparts.count >= 2i64) {
+            LlOperand:sval = raw parse_typed_operand_ctx(stparts[0i64], structs);
+            LlOperand:sptr = raw parse_typed_operand_ctx(stparts[1i64], structs);
+            if ((sval.bit_width <= 0i32) || (sptr.bit_width <= 0i32)) {
+                ins = raw make_base_instr(LlOp.Unsupported, "", sval.bit_width, line);
+                if (sval.bit_width == -2i32) { ins.callee = "SIMD_VECTOR"; }
+                if (sval.bit_width == -3i32) { ins.callee = "FLOAT_OP"; }
+            } else {
+                ins = raw make_base_instr(LlOp.Store, "", 0i32, line);
+                ins.a = move(sval);
+                ins.b = move(sptr);
+            }
+        }
+    }
+    else { if (raw str_starts(rhs, "insertvalue ")) {
+        ins = raw parse_insertvalue_instr(dst, raw slice_safe(rhs, 12i64, rhs.len), structs, line);
+    }
+    else { if (raw str_starts(rhs, "extractvalue ")) {
+        ins = raw parse_extractvalue_instr(dst, raw slice_safe(rhs, 13i64, rhs.len), structs, line);
+    }
+    else { if ((raw str_starts(rhs, "call ")) || (raw str_starts(rhs, "tail call ")) || (raw str_starts(rhs, "musttail call ")) || (raw str_starts(rhs, "notail call "))) {
+        ins = raw parse_call_instr(dst, rhs, structs, line);
+    }
+    else { if (raw str_starts(rhs, "br ")) {
+        string:brest = raw trim_ascii(raw slice_safe(rhs, 3i64, rhs.len));
+        if (raw str_starts(brest, "label %")) {
+            string:tbb = raw trim_ascii(raw slice_safe(brest, 7i64, brest.len));
+            ins = raw make_base_instr(LlOp.Br, "", 0i32, line);
+            ins.callee = move(tbb);
+        } else {
+            List<string>:bparts = raw ll_split_top_commas(brest);
+            if (bparts.count == 3i64) {
+                ins = raw make_base_instr(LlOp.CondBr, "", 0i32, line);
+                ins.a = raw parse_typed_operand_ctx(bparts[0i64], structs);
+                string:t1 = raw trim_ascii(bparts[1i64]);
+                string:t2 = raw trim_ascii(bparts[2i64]);
+                if (raw str_starts(t1, "label %")) { t1 = raw slice_safe(t1, 7i64, t1.len); }
+                if (raw str_starts(t2, "label %")) { t2 = raw slice_safe(t2, 7i64, t2.len); }
+                ins.callee = move(t1);
+                ins.false_bb = move(t2);
+            }
+        }
+    }
+    else { if (raw str_starts(rhs, "ret ")) {
+        string:rrest = raw trim_ascii(raw slice_safe(rhs, 4i64, rhs.len));
+        if (string_equals(rrest, "void")) {
+            ins = raw make_base_instr(LlOp.RetVoid, "", 0i32, line);
+        } else {
+            LlOperand:rv = raw parse_typed_operand_ctx(rrest, structs);
+            if (rv.bit_width < 0i32) {
+                ins = raw make_base_instr(LlOp.Unsupported, "", rv.bit_width, line);
+            } else {
+                if ((rv.bit_width == 0i32) && (rv.kind == OpKind.Imm) && (!rv.out_of_i16_range) && (!string_equals(rv.sym, "undef"))) {
+                    ins = raw make_base_instr(LlOp.RetVoid, "", 0i32, line);
+                } else {
+                    ins = raw make_base_instr(LlOp.Ret, "", rv.bit_width, line);
+                    ins.a = move(rv);
+                }
+            }
+        }
+    }
+    else { if (string_equals(rhs, "unreachable")) {
+        ins = raw make_base_instr(LlOp.Unreachable, "", 0i32, line);
+    } }}}}}}}}}}}}}}}}}}}}}}}}}}
+
+    ins.dbg_line = dln;
+    ins.dbg_col  = dcl;
+    pass ins;
+};
+
+// Parses `define ... @fn(<params...>)` with balanced `(`...`)` matching (`C2`) and zero `%` wildcards (`A3`).
+func:parse_fn_header = LlFn(string:line, List<NamedStructTy>->:structs) never fails {
+    int64:at_pos = raw find_byte_from(line, 64u8, 0i64);
+    int64:lp = raw find_fn_open_paren(line, at_pos);
+    int64:rp = raw find_matching_rparen(line, lp);
+    if ((at_pos < 0i64) || (lp < 0i64) || (rp < 0i64)) {
+        pass LlFn{
+            llvm_name: "@__malformed_fn_header",
+            ret_ty: "MALFORMED_FN_HEADER",
+            ret_bits: -1i32,
+            rom_bank: 0i32,
+            params: raw list_init::<LlParam>(1i64),
+            blocks: raw list_init::<LlBlock>(1i64)
+        };
+    }
+
+    string:prefix = raw trim_ascii(raw slice_safe(line, 6i64, at_pos));
+    List<string>:pw = raw ll_split_words(prefix);
+    string:ret_ty = "void";
+    bool:bad_ret_attr = false;
+    if ((raw find_sub_from(prefix, "sret", 0i64)) >= 0i64) {
+        bad_ret_attr = true;
+    }
+    if (pw.count > 0i64) {
+        if ((raw str_ends(prefix, "}")) || (raw str_ends(prefix, ">"))) {
+            int64:lc = raw find_byte_from(prefix, 123u8, 0i64);
+            if (lc < 0i64) { lc = raw find_byte_from(prefix, 60u8, 0i64); }
+            if (lc >= 0i64) { ret_ty = raw slice_safe(prefix, lc, prefix.len); }
+        } else {
+            ret_ty = string_concat(pw[pw.count - 1i64], "");
+        }
+    }
+    string:fn_sym = raw trim_ascii(raw slice_safe(line, at_pos, lp));
+    string:p_txt = raw trim_ascii(raw slice_safe(line, lp + 1i64, rp));
+
+    List<LlParam>:params = raw list_init::<LlParam>(4i64);
+    if (p_txt.len > 0i64) {
+        List<string>:pp = raw ll_split_top_commas(p_txt);
+        int64:i = 0i64;
+        while (i < pp.count) decreases (pp.count - i) {
+            string:pitem = raw trim_ascii(pp[i]);
+            if (string_equals(pitem, "...")) {
+                drop list_push(@params, LlParam{ name: "%__varargs", ty_str: "...", bits: -1i32, is_ptr: false });
+            } else {
+                string:pty = "";
+                string:pnm = "";
+                bool:bad_pattr = false;
+                bool:ok_p = raw split_typed_value(pitem, @pty, @pnm, @bad_pattr);
+                if ((!ok_p) || bad_pattr || (pty.len == 0i64) || (!(raw str_starts(pnm, "%")))) {
+                    drop list_push(@params, LlParam{
+                        name: "%__bad_param",
+                        ty_str: string_concat(pitem, ""),
+                        bits: -1i32,
+                        is_ptr: false
+                    });
+                } else {
+                    int32:pbits = raw ty_to_bits_ctx(pty, structs);
+                    // A `{ i32 }` parameter (`0` bits) or void parameter is invalid unless scalar/1-field/status-tuple
+                    if ((pbits == 0i32) && (!string_equals(pty, "{ i32 }"))) {
+                        pbits = -1i32;
+                    }
+                    drop list_push(@params, LlParam{
+                        name: move(pnm),
+                        ty_str: string_concat(pty, ""),
+                        bits: pbits,
+                        is_ptr: string_equals(pty, "ptr")
+                    });
+                }
+            }
+            i = i + 1i64;
+        }
+    }
+
+    int32:bank = 0i32;
+    int64:bp = raw find_sub_from(fn_sym, "romx_b", 0i64);
+    if (bp < 0i64) { bp = raw find_sub_from(fn_sym, "ROMX_B", 0i64); }
+    if (bp >= 0i64) {
+        fixed uint8[]:fb = string_bytes(fn_sym);
+        int64:q = bp + 6i64;
+        int32:acc = 0i32;
+        int32:digs = 0i32;
+        while ((q < fb.len) && (fb[q] >= 48u8) && (fb[q] <= 57u8)) decreases (fb.len - q) {
+            if (acc < 100000i32) {
+                acc = (acc * 10i32) + ((fb[q] - 48u8) => int32);
+            }
+            digs = digs + 1i32;
+            q = q + 1i64;
+        }
+        if (digs > 0i32) {
+            if (acc <= 0i32) { bank = -1i32; }
+            else { bank = acc; }
+        }
+    }
+
+    int32:rbits = raw ty_to_bits_ctx(ret_ty, structs);
+    if (bad_ret_attr) { rbits = -1i32; }
+
+    pass LlFn{
+        llvm_name: move(fn_sym),
+        ret_ty: string_concat(ret_ty, ""),
+        ret_bits: rbits,
+        rom_bank: bank,
+        params: move(params),
+        blocks: raw list_init::<LlBlock>(8i64)
+    };
+};
+
+struct:RawTypeLine = {
+    string:tnm;
+    string:trhs;
+};
+
+func:resolve_all_struct_defs = List<NamedStructTy>(List<LlLine>->:lines) never fails {
+    List<RawTypeLine>:tdefs = raw list_init::<RawTypeLine>(16i64);
+    List<NamedStructTy>:structs = raw list_init::<NamedStructTy>(16i64);
+    int64:i = 0i64;
+    while (i < lines.count) decreases (lines.count - i) {
+        string:ln = string_concat((<-lines)[i].text, "");
+        if ((raw str_starts(ln, "%")) && ((raw find_sub_from(ln, " = type ", 0i64)) > 0i64)) {
+            int64:eq = raw find_sub_from(ln, " = ", 0i64);
+            string:tnm = raw slice_safe(ln, 0i64, eq);
+            string:trhs = raw slice_safe(ln, eq + 3i64, ln.len);
+            drop list_push(@tdefs, RawTypeLine{ tnm: string_concat(tnm, ""), trhs: string_concat(trhs, "") });
+            NamedStructTy:ns0 = raw ll_parse_type_def(tnm, trhs, @structs);
+            drop list_push(@structs, move(ns0));
+        }
+        i = i + 1i64;
+    }
+    // Run 6 fixed-point refinement passes so forward-referenced nested structs resolve exact sizes, alignments, and ptr flags.
+    int32:pass_no = 0i32;
+    while (pass_no < 6i32) decreases (6i32 - pass_no) {
+        int64:ti = 0i64;
+        while (ti < tdefs.count) decreases (tdefs.count - ti) {
+            NamedStructTy:ns1 = raw ll_parse_type_def(tdefs[ti].tnm, tdefs[ti].trhs, @structs);
+            structs[ti] = move(ns1);
+            ti = ti + 1i64;
+        }
+        pass_no = pass_no + 1i32;
+    }
+    pass structs;
+};
+
+struct:TrackedStateParam = {
+    string:fn_name;
+    int32:param_idx;
+};
+
+func:is_sdk_or_prelude_struct = bool(string:norm_ty) never fails {
+    if ((raw str_starts(norm_ty, "%npk.prelude.")) ||
+        (raw str_starts(norm_ty, "%npk.frame.")) ||
+        (raw str_ends(norm_ty, ".LcdOffToken")) || string_equals(norm_ty, "%LcdOffToken") ||
+        (raw str_ends(norm_ty, ".VBlankToken")) || string_equals(norm_ty, "%VBlankToken") ||
+        (raw str_ends(norm_ty, ".HBlankToken")) || string_equals(norm_ty, "%HBlankToken") ||
+        (raw str_ends(norm_ty, ".Ch3WaveLock")) || string_equals(norm_ty, "%Ch3WaveLock") ||
+        (raw str_ends(norm_ty, ".PaletteGuard")) || string_equals(norm_ty, "%PaletteGuard")) {
+        pass true;
+    }
+    pass false;
+};
+
+func:str_list_has = bool(List<string>->:xs, string:s) never fails {
+    int64:i = 0i64;
+    while (i < xs.count) decreases (xs.count - i) {
+        if (string_equals((<-xs)[i], s)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:tracked_param_idx = int32(List<TrackedStateParam>->:wl, string:fn_nm) never fails {
+    int64:i = 0i64;
+    while (i < wl.count) decreases (wl.count - i) {
+        if (string_equals((<-wl)[i].fn_name, fn_nm)) {
+            pass (<-wl)[i].param_idx;
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+func:add_tracked_param = NIL(List<TrackedStateParam>->:wl, string:fn_nm, int32:pidx) never fails {
+    if ((fn_nm.len == 0i64) || (pidx < 0i32)) { pass NIL; }
+    if ((raw tracked_param_idx(wl, fn_nm)) >= 0i32) { pass NIL; }
+    drop list_push(wl, TrackedStateParam{ fn_name: string_concat(fn_nm, ""), param_idx: pidx });
+    pass NIL;
+};
+
+func:fn_sym_matches_hook = bool(string:fn_sym_raw, string:hook) never fails {
+    if (hook.len == 0i64) { pass false; }
+    string:s = raw trim_ascii(fn_sym_raw);
+    fixed uint8[]:b = string_bytes(s);
+    int64:lo = 0i64;
+    int64:hi = b.len;
+    if ((b.len > 0i64) && (b[0i64] == 64u8)) { lo = 1i64; }
+    if (((lo + 1i64) < hi) && (b[lo] == 34u8) && (b[hi - 1i64] == 34u8)) {
+        lo = lo + 1i64;
+        hi = hi - 1i64;
+    }
+    string:core = raw slice_safe(s, lo, hi);
+    if (string_equals(core, hook)) { pass true; }
+    pass (raw str_ends(core, string_concat(".", hook)));
+};
+
+func:lookup_named_struct_bytes = int32(List<NamedStructTy>->:structs, string:ty_tok) never fails {
+    string:nt = raw ll_norm_struct_name(ty_tok);
+    if (raw is_sdk_or_prelude_struct(nt)) { pass 0i32; }
+    int64:si = 0i64;
+    while (si < structs.count) decreases (structs.count - si) {
+        if (string_equals((<-structs)[si].name, nt)) {
+            if ((<-structs)[si].has_ptr_field || (<-structs)[si].has_unknown_field || ((<-structs)[si].byte_size < 0i32)) {
+                pass -2i32;
+            }
+            pass (<-structs)[si].byte_size;
+        }
+        si = si + 1i64;
+    }
+    pass 0i32;
+};
+
+// Extracts `GameState` struct byte size from `%<StateStruct> = type { ... }` in `raw.ll`
+// by tracing the root `GameState->` `ptr` parameter across stack slots and helper calls.
+// Returns `-2` if the `GameState` struct contains any pointer (`ptr`), vector, float, or odd-width field!
+pub func:extract_raw_ll_state_bytes = int32(
+    string:ll_text,
+    string:fn_init,
+    string:fn_update,
+    string:fn_vblank,
+    string:fn_stat,
+    string:fn_timer,
+    string:fn_serial,
+    string:fn_joypad
+) never fails {
+    if (ll_text.len == 0i64) { pass 0i32; }
+    List<LlLine>:lines = raw ll_lex_lines(ll_text);
+    List<NamedStructTy>:structs = raw resolve_all_struct_defs(@lines);
+    if (structs.count == 0i64) { pass 0i32; }
+
+    List<TrackedStateParam>:wl = raw list_init::<TrackedStateParam>(16i64);
+    int64:hi = 0i64;
+    while (hi < lines.count) decreases (lines.count - hi) {
+        string:hln = string_concat(lines[hi].text, "");
+        if (raw str_starts(hln, "define ")) {
+            LlFn:hdr0 = raw parse_fn_header(hln, @structs);
+            bool:is_hk = (raw fn_sym_matches_hook(hdr0.llvm_name, fn_init)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_update)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_vblank)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_stat)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_timer)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_serial)) ||
+                         (raw fn_sym_matches_hook(hdr0.llvm_name, fn_joypad));
+            if (is_hk && (hdr0.params.count > 0i64)) {
+                int32:last_p = (hdr0.params.count =>! int32) - 1i32;
+                drop add_tracked_param(@wl, hdr0.llvm_name, last_p);
+            }
+        }
+        hi = hi + 1i64;
+    }
+
+    int32:hop = 0i32;
+    while (hop < 4i32) decreases (4i32 - hop) {
+        bool:in_fn = false;
+        List<string>:state_ptrs = raw list_init::<string>(8i64);
+        List<string>:state_slots = raw list_init::<string>(4i64);
+        int64:i = 0i64;
+        while (i < lines.count) decreases (lines.count - i) {
+            string:ln = string_concat(lines[i].text, "");
+            if (raw str_starts(ln, "define ")) {
+                LlFn:hdr = raw parse_fn_header(ln, @structs);
+                int32:pidx = raw tracked_param_idx(@wl, hdr.llvm_name);
+                state_ptrs = raw list_init::<string>(8i64);
+                state_slots = raw list_init::<string>(4i64);
+                if ((pidx >= 0i32) && ((pidx => int64) < hdr.params.count)) {
+                    in_fn = true;
+                    drop list_push(@state_ptrs, string_concat(hdr.params[pidx => int64].name, ""));
+                } else {
+                    in_fn = false;
+                }
+            } else {
+                if (string_equals(ln, "}")) {
+                    in_fn = false;
+                } else {
+                    if (in_fn) {
+                        string:dst = "";
+                        string:rhs = string_concat(ln, "");
+                        if (raw str_starts(ln, "%")) {
+                            int64:eq = raw find_sub_from(ln, " = ", 0i64);
+                            if (eq > 0i64) {
+                                dst = raw trim_ascii(raw slice_safe(ln, 0i64, eq));
+                                rhs = raw trim_ascii(raw slice_safe(ln, eq + 3i64, ln.len));
+                            }
+                        }
+
+                        if (raw str_starts(rhs, "store ")) {
+                            string:sr = raw slice_safe(rhs, 6i64, rhs.len);
+                            if (raw str_starts(sr, "volatile ")) { sr = raw slice_safe(sr, 9i64, sr.len); }
+                            List<string>:sp = raw ll_split_top_commas(sr);
+                            if (sp.count >= 2i64) {
+                                LlOperand:sv = raw parse_typed_operand_ctx(sp[0i64], @structs);
+                                LlOperand:sd = raw parse_typed_operand_ctx(sp[1i64], @structs);
+                                if ((sv.kind == OpKind.Reg) && (sd.kind == OpKind.Reg) && (raw str_list_has(@state_ptrs, sv.sym))) {
+                                    drop list_push(@state_slots, string_concat(sd.sym, ""));
+                                }
+                                if ((sd.kind == OpKind.Reg) && (raw str_list_has(@state_ptrs, sd.sym))) {
+                                    List<string>:sw = raw ll_split_words(sp[0i64]);
+                                    if ((sw.count >= 1i64) && (raw str_starts(sw[0i64], "%"))) {
+                                        int32:sz_st = raw lookup_named_struct_bytes(@structs, sw[0i64]);
+                                        if (sz_st != 0i32) { pass sz_st; }
+                                    }
+                                }
+                            }
+                        } else {
+                            if (raw str_starts(rhs, "load ")) {
+                                string:lr = raw slice_safe(rhs, 5i64, rhs.len);
+                                if (raw str_starts(lr, "volatile ")) { lr = raw slice_safe(lr, 9i64, lr.len); }
+                                List<string>:lp = raw ll_split_top_commas(lr);
+                                if (lp.count >= 2i64) {
+                                    string:lty = raw trim_ascii(lp[0i64]);
+                                    LlOperand:lsrc = raw parse_typed_operand_ctx(lp[1i64], @structs);
+                                    if ((dst.len > 0i64) && string_equals(lty, "ptr") && (lsrc.kind == OpKind.Reg) && (raw str_list_has(@state_slots, lsrc.sym))) {
+                                        drop list_push(@state_ptrs, string_concat(dst, ""));
+                                    }
+                                    if ((raw str_starts(lty, "%")) && (lsrc.kind == OpKind.Reg) && (raw str_list_has(@state_ptrs, lsrc.sym))) {
+                                        int32:sz_ld = raw lookup_named_struct_bytes(@structs, lty);
+                                        if (sz_ld != 0i32) { pass sz_ld; }
+                                    }
+                                }
+                            } else {
+                                if (raw str_starts(rhs, "getelementptr ")) {
+                                    string:gr = raw strip_opcode_flags(raw slice_safe(rhs, 14i64, rhs.len));
+                                    List<string>:gp = raw ll_split_top_commas(gr);
+                                    if (gp.count >= 2i64) {
+                                        string:gty = raw trim_ascii(gp[0i64]);
+                                        LlOperand:gbase = raw parse_typed_operand_ctx(gp[1i64], @structs);
+                                        if ((gbase.kind == OpKind.Reg) && (raw str_list_has(@state_ptrs, gbase.sym)) && (raw str_starts(gty, "%"))) {
+                                            int32:sz_gp = raw lookup_named_struct_bytes(@structs, gty);
+                                            if (sz_gp != 0i32) { pass sz_gp; }
+                                        }
+                                    }
+                                } else {
+                                    if ((raw str_starts(rhs, "call ")) || (raw str_starts(rhs, "tail call "))) {
+                                        LlInstr:ci = raw parse_call_instr(dst, rhs, @structs, ln);
+                                        int64:ai = 0i64;
+                                        while (ai < ci.call_args.count) decreases (ci.call_args.count - ai) {
+                                            if ((ci.call_args[ai].kind == OpKind.Reg) && (raw str_list_has(@state_ptrs, ci.call_args[ai].sym))) {
+                                                drop add_tracked_param(@wl, ci.callee, ai =>! int32);
+                                            }
+                                            ai = ai + 1i64;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1i64;
+        }
+        hop = hop + 1i32;
+    }
+    pass 0i32;
+};
+
+pub func:ll_parse_module = LlModule(string:ir_text, string:origin_npk) never fails {
+    List<LlLine>:lines = raw ll_lex_lines(ir_text);
+    List<NamedStructTy>:structs = raw resolve_all_struct_defs(@lines);
+    List<LlGlobal>:globals = raw list_init::<LlGlobal>(16i64);
+    List<LlFn>:fns = raw list_init::<LlFn>(16i64);
+    List<DbgLocEntry>:locs = raw list_init::<DbgLocEntry>(32i64);
+    List<string>:errs = raw list_init::<string>(4i64);
+
+    // Pre-pass 1b: collect `!N = !DILocation(...)`
+    int64:i = 0i64;
+    while (i < lines.count) decreases (lines.count - i) {
+        string:ln = string_concat(lines[i].text, "");
+        if ((raw str_starts(ln, "!")) && ((raw find_sub_from(ln, "!DILocation(", 0i64)) > 0i64)) {
+            int64:eq2 = raw find_sub_from(ln, " = ", 0i64);
+            int32:mid = (raw parse_i64_dec(raw slice_safe(ln, 1i64, eq2), -1i64)) =>! int32;
+            int64:lp = raw find_sub_from(ln, "line: ", 0i64);
+            int64:cp = raw find_sub_from(ln, "column: ", 0i64);
+            int32:dl = 1i32;
+            int32:dc = 1i32;
+            if (lp > 0i64) {
+                int64:c1 = raw find_byte_from(ln, 44u8, lp + 6i64);
+                if (c1 < 0i64) { c1 = raw find_byte_from(ln, 41u8, lp + 6i64); }
+                dl = (raw parse_i64_dec(raw slice_safe(ln, lp + 6i64, c1), 1i64)) =>! int32;
+            }
+            if (cp > 0i64) {
+                int64:c2 = raw find_byte_from(ln, 44u8, cp + 8i64);
+                if (c2 < 0i64) { c2 = raw find_byte_from(ln, 41u8, cp + 8i64); }
+                dc = (raw parse_i64_dec(raw slice_safe(ln, cp + 8i64, c2), 1i32 => int64)) =>! int32;
+            }
+            if (dl < 1i32) { dl = 1i32; }
+            if (dc < 1i32) { dc = 1i32; }
+            if (mid >= 0i32) {
+                drop list_push(@locs, DbgLocEntry{ md_id: mid, line: dl, col: dc });
+            }
+        }
+        i = i + 1i64;
+    }
+
+    // Pass 2: parse globals and functions (including multi-line `switch [...]`)
+    i = 0i64;
+    while (i < lines.count) decreases (lines.count - i) {
+        string:ln2 = string_concat(lines[i].text, "");
+        if (raw str_starts(ln2, "@")) {
+            LlGlobal:g = raw ll_try_parse_global(ln2, @structs);
+            if (g.valid) {
+                drop list_push(@globals, move(g));
+            }
+            i = i + 1i64;
+            continue;
+        }
+        if (raw str_starts(ln2, "define ")) {
+            LlFn:fn_obj = raw parse_fn_header(ln2, @structs);
+            LlBlock:cur_bb = LlBlock{ label: "entry", instrs: raw list_init::<LlInstr>(16i64) };
+            bool:has_bb = false;
+            i = i + 1i64;
+            while (i < lines.count) decreases (lines.count - i) {
+                string:bln = string_concat(lines[i].text, "");
+                if (string_equals(bln, "}")) {
+                    if (has_bb || (cur_bb.instrs.count > 0i64)) {
+                        drop list_push(@(fn_obj.blocks), move(cur_bb));
+                    }
+                    i = i + 1i64;
+                    break;
+                }
+                if (raw str_starts(bln, "#dbg_")) {
+                    i = i + 1i64;
+                    continue;
+                }
+                if (raw str_ends(bln, ":")) {
+                    if (has_bb || (cur_bb.instrs.count > 0i64)) {
+                        drop list_push(@(fn_obj.blocks), move(cur_bb));
+                    }
+                    string:lbl = raw slice_safe(bln, 0i64, bln.len - 1i64);
+                    cur_bb = LlBlock{ label: move(lbl), instrs: raw list_init::<LlInstr>(16i64) };
+                    has_bb = true;
+                    i = i + 1i64;
+                    continue;
+                }
+                if ((raw str_starts(bln, "switch ")) && (raw str_ends(bln, "["))) {
+                    string:swh = raw trim_ascii(raw slice_safe(bln, 7i64, bln.len - 1i64));
+                    List<string>:swp = raw ll_split_top_commas(swh);
+                    LlInstr:sw_ins = raw make_base_instr(LlOp.Switch, "", 0i32, bln);
+                    if (swp.count >= 2i64) {
+                        sw_ins.a = raw parse_typed_operand_ctx(swp[0i64], @structs);
+                        string:dfb = raw trim_ascii(swp[1i64]);
+                        if (raw str_starts(dfb, "label %")) { dfb = raw slice_safe(dfb, 7i64, dfb.len); }
+                        sw_ins.false_bb = move(dfb);
+                    }
+                    i = i + 1i64;
+                    while (i < lines.count) decreases (lines.count - i) {
+                        string:aln = string_concat(lines[i].text, "");
+                        if (raw str_starts(aln, "]")) {
+                            i = i + 1i64;
+                            break;
+                        }
+                        List<string>:ap = raw ll_split_top_commas(aln);
+                        if (ap.count >= 2i64) {
+                            LlOperand:cv = raw parse_typed_operand_ctx(ap[0i64], @structs);
+                            bool:arm_oor = (cv.kind != OpKind.Imm) || (cv.bit_width <= 0i32) || cv.out_of_i16_range;
+                            string:atgt = raw trim_ascii(ap[1i64]);
+                            if (raw str_starts(atgt, "label %")) { atgt = raw slice_safe(atgt, 7i64, atgt.len); }
+                            drop list_push(@(sw_ins.sw_arms), SwitchArm{ case_val: cv.imm, out_of_range: arm_oor, target_bb: move(atgt) });
+                        }
+                        i = i + 1i64;
+                    }
+                    if (sw_ins.a.bit_width <= 0i32) {
+                        sw_ins.op = LlOp.Unsupported;
+                    }
+                    drop list_push(@(cur_bb.instrs), move(sw_ins));
+                    has_bb = true;
+                    continue;
+                }
+
+                drop list_push(@(cur_bb.instrs), raw parse_single_instr(bln, @structs, @locs));
+                has_bb = true;
+                i = i + 1i64;
+            }
+            drop list_push(@fns, move(fn_obj));
+            continue;
+        }
+        i = i + 1i64;
+    }
+
+    pass LlModule{
+        source_file: string_concat(origin_npk, ""),
+        structs: move(structs),
+        globals: move(globals),
+        fns: move(fns),
+        parse_errors: move(errs)
+    };
+};

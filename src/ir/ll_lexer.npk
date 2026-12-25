@@ -1,0 +1,377 @@
+// ll_lexer.npk — Post-`opt` LLVM 20.1.8 Textual IR Line Splitter, Comment Stripper & ABI-Aligned Type Sizer (Track C, WP-12)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:ll_lexer;
+
+use "../core/intern.npk".*;
+
+pub struct:NamedStructTy = {
+    string:name;              // Normalized unquoted `%npk.mod.StructName`
+    int32:byte_size;          // Exact LLVM x86_64 DataLayout size (-1 if any field is unknown/unsupported)
+    int32:abi_align;
+    bool:has_ptr_field;       // True if this struct (or any nested field/array) contains `ptr`
+    bool:has_unknown_field;   // True if this struct (or any nested field/array) contains odd width / float / vector / unresolved type
+    List<int32>:field_offsets;
+    List<int32>:field_sizes;
+    List<string>:field_types;
+};
+
+// Normalizes `%"npk.foo.Bar"` and `%npk.foo.Bar` to `"%npk.foo.Bar"`.
+pub func:ll_norm_struct_name = string(string:raw_nm) never fails {
+    string:t = raw trim_ascii(raw_nm);
+    fixed uint8[]:b = string_bytes(t);
+    if ((b.len >= 4i64) && (b[0i64] == 37u8) && (b[1i64] == 34u8) && (b[b.len - 1i64] == 34u8)) {
+        pass string_concat("%", raw slice_safe(t, 2i64, b.len - 1i64));
+    }
+    pass t;
+};
+
+pub func:align_up_i32 = int32(int32:off, int32:al) never fails {
+    if (al <= 1i32) { pass off; }
+    int32:rem = off % al;
+    if (rem == 0i32) { pass off; }
+    pass (off + (al - rem));
+};
+
+// Strips trailing `; ...` LLVM IR comments while preserving `;` inside `"..."` and `c"..."` literals.
+pub func:ll_strip_comment = string(string:line) never fails {
+    fixed uint8[]:b = string_bytes(line);
+    bool:in_q = false;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 34u8) {
+            bool:escaped = (i > 0i64) && (b[i - 1i64] == 92u8);
+            if (!escaped) { in_q = !in_q; }
+        } else {
+            if ((!in_q) && (c == 59u8)) { // ';'
+                pass (raw trim_ascii(raw slice_safe(line, 0i64, i)));
+            }
+        }
+        i = i + 1i64;
+    }
+    pass (raw trim_ascii(line));
+};
+
+// Splits `text` into trimmed, comment-free non-empty lines (preserving 1-based physical `.ll` line numbers).
+pub struct:LlLine = {
+    int32:line_no;
+    string:text;
+};
+
+pub func:ll_lex_lines = List<LlLine>(string:ir_text) never fails {
+    List<LlLine>:out = raw list_init::<LlLine>(256i64);
+    fixed uint8[]:b = string_bytes(ir_text);
+    int64:pos = 0i64;
+    int32:lno = 1i32;
+    while (pos <= b.len) decreases (b.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(ir_text, 10u8, pos);
+        int64:line_end = b.len;
+        if (nl >= 0i64) { line_end = nl; }
+        string:raw_ln = raw slice_safe(ir_text, pos, line_end);
+        string:clean = raw ll_strip_comment(raw_ln);
+        if (clean.len > 0i64) {
+            drop list_push(@out, LlLine{ line_no: lno, text: move(clean) });
+        }
+        pos = line_end + 1i64;
+        lno = lno + 1i32;
+    }
+    pass out;
+};
+
+// Splits a comma-separated list at top-level (ignoring commas inside `{...}`, `[...]`, `(...)`, `<...>`, `"..."`).
+pub func:ll_split_top_commas = List<string>(string:s) never fails {
+    List<string>:parts = raw list_init::<string>(8i64);
+    fixed uint8[]:b = string_bytes(s);
+    int32:depth = 0i32;
+    bool:in_q = false;
+    int64:seg = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 34u8) {
+            in_q = !in_q;
+        } else {
+            if (!in_q) {
+                if ((c == 40u8) || (c == 91u8) || (c == 123u8) || (c == 60u8)) {
+                    depth = depth + 1i32;
+                } else {
+                    if ((c == 41u8) || (c == 93u8) || (c == 125u8) || (c == 62u8)) {
+                        if (depth > 0i32) { depth = depth - 1i32; }
+                    } else {
+                        if ((depth == 0i32) && (c == 44u8)) { // ','
+                            string:item = raw trim_ascii(raw slice_safe(s, seg, i));
+                            if (item.len > 0i64) {
+                                drop list_push(@parts, move(item));
+                            }
+                            seg = i + 1i64;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    string:tail = raw trim_ascii(raw slice_safe(s, seg, b.len));
+    if (tail.len > 0i64) {
+        drop list_push(@parts, move(tail));
+    }
+    pass parts;
+};
+
+// Splits whitespace-separated words (respecting `"..."` quoted symbols).
+pub func:ll_split_words = List<string>(string:s) never fails {
+    List<string>:words = raw list_init::<string>(8i64);
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        while ((i < b.len) && (raw ascii_is_ws(b[i]))) decreases (b.len - i) {
+            i = i + 1i64;
+        }
+        if (i >= b.len) { break; }
+        int64:st = i;
+        bool:in_q = false;
+        while (i < b.len) decreases (b.len - i) {
+            uint8:c = b[i];
+            if (c == 34u8) { in_q = !in_q; }
+            if ((!in_q) && (raw ascii_is_ws(c))) { break; }
+            i = i + 1i64;
+        }
+        drop list_push(@words, raw slice_safe(s, st, i));
+    }
+    pass words;
+};
+
+// Returns true iff `ty_raw` is `ptr` or transitively embeds a `ptr` inside an array or struct.
+// Reachable SM83 structs, `alloca`s, GEPs, and `GameState` definitions containing `ptr` fields are refused (`2002`)
+// because `npkc`/`opt` emit `x86_64` 8-byte pointer offsets while SM83 addresses are 2 bytes!
+pub func:ll_type_contains_ptr = bool(string:ty_raw, List<NamedStructTy>->:structs) never fails {
+    string:t = raw trim_ascii(ty_raw);
+    if (string_equals(t, "ptr")) { pass true; }
+    if ((raw str_starts(t, "[")) && (raw str_ends(t, "]"))) {
+        string:inner = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        int64:xp = raw find_sub_from(inner, " x ", 0i64);
+        if (xp > 0i64) {
+            string:ety = raw trim_ascii(raw slice_safe(inner, xp + 3i64, inner.len));
+            pass (raw ll_type_contains_ptr(ety, structs));
+        }
+        pass false;
+    }
+    if ((raw str_starts(t, "<{")) && (raw str_ends(t, "}>"))) {
+        string:pinner = raw trim_ascii(raw slice_safe(t, 2i64, t.len - 2i64));
+        List<string>:pfields = raw ll_split_top_commas(pinner);
+        int64:pk = 0i64;
+        while (pk < pfields.count) decreases (pfields.count - pk) {
+            if (raw ll_type_contains_ptr(pfields[pk], structs)) { pass true; }
+            pk = pk + 1i64;
+        }
+        pass false;
+    }
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        string:inner2 = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        List<string>:fields = raw ll_split_top_commas(inner2);
+        int64:k = 0i64;
+        while (k < fields.count) decreases (fields.count - k) {
+            if (raw ll_type_contains_ptr(fields[k], structs)) { pass true; }
+            k = k + 1i64;
+        }
+        pass false;
+    }
+    if (raw str_starts(t, "%")) {
+        string:nt = raw ll_norm_struct_name(t);
+        int64:si = 0i64;
+        while (si < structs.count) decreases (structs.count - si) {
+            if (string_equals((<-structs)[si].name, nt)) {
+                pass (<-structs)[si].has_ptr_field;
+            }
+            si = si + 1i64;
+        }
+    }
+    pass false;
+};
+
+// Computes LLVM DataLayout ABI alignment matching `npkc`/`opt` `x86_64` byte offsets.
+pub func:ll_type_abi_align = int32(string:ty_raw, List<NamedStructTy>->:structs) never fails {
+    string:t = raw trim_ascii(ty_raw);
+    if (string_equals(t, "void") || string_equals(t, "i1") || string_equals(t, "i8")) { pass 1i32; }
+    if (string_equals(t, "i16")) { pass 2i32; }
+    if (string_equals(t, "i32")) { pass 4i32; }
+    if (string_equals(t, "i64") || string_equals(t, "ptr")) { pass 8i32; }
+
+    if ((raw str_starts(t, "[")) && (raw str_ends(t, "]"))) {
+        string:inner = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        int64:xp = raw find_sub_from(inner, " x ", 0i64);
+        if (xp > 0i64) {
+            string:ety = raw trim_ascii(raw slice_safe(inner, xp + 3i64, inner.len));
+            pass (raw ll_type_abi_align(ety, structs));
+        }
+        pass 1i32;
+    }
+
+    if ((raw str_starts(t, "<{")) && (raw str_ends(t, "}>"))) {
+        pass 1i32;
+    }
+
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        string:inner2 = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        List<string>:fields = raw ll_split_top_commas(inner2);
+        int32:max_al = 1i32;
+        int64:k = 0i64;
+        while (k < fields.count) decreases (fields.count - k) {
+            int32:fal = raw ll_type_abi_align(fields[k], structs);
+            if (fal > max_al) { max_al = fal; }
+            k = k + 1i64;
+        }
+        pass max_al;
+    }
+
+    if (raw str_starts(t, "%")) {
+        string:nt = raw ll_norm_struct_name(t);
+        int64:si = 0i64;
+        while (si < structs.count) decreases (structs.count - si) {
+            if (string_equals((<-structs)[si].name, nt)) {
+                pass (<-structs)[si].abi_align;
+            }
+            si = si + 1i64;
+        }
+    }
+    pass 1i32;
+};
+
+// Computes exact LLVM `x86_64` DataLayout byte size (`ptr` = 8 bytes, matching `ll_type_abi_align("ptr") == 8`!).
+// Returns `-1` for any unknown, vector, floating-point, odd-width, or unresolved struct type (never silently guessing 2!).
+pub func:ll_type_byte_size = int32(string:ty_raw, List<NamedStructTy>->:structs) never fails {
+    string:t = raw trim_ascii(ty_raw);
+    if (string_equals(t, "void")) { pass 0i32; }
+    if (string_equals(t, "i1") || string_equals(t, "i8")) { pass 1i32; }
+    if (string_equals(t, "i16")) { pass 2i32; }
+    if (string_equals(t, "i32")) { pass 4i32; }
+    if (string_equals(t, "i64") || string_equals(t, "ptr")) { pass 8i32; }
+
+    // Array type: `[N x ElemTy]`
+    if ((raw str_starts(t, "[")) && (raw str_ends(t, "]"))) {
+        string:inner = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        int64:xp = raw find_sub_from(inner, " x ", 0i64);
+        if (xp > 0i64) {
+            bool:cnt_ok = false;
+            int64:cnt64 = raw parse_i64_dec_checked(raw slice_safe(inner, 0i64, xp), @cnt_ok);
+            if ((!cnt_ok) || (cnt64 < 0i64) || (cnt64 > 1048576i64)) { pass -1i32; }
+            string:ety = raw trim_ascii(raw slice_safe(inner, xp + 3i64, inner.len));
+            int32:esz = raw ll_type_byte_size(ety, structs);
+            if (esz < 0i32) { pass -1i32; }
+            int64:tot = cnt64 * (esz => int64);
+            if (tot > 1048576i64) { pass 1048577i32; }
+            pass (tot =>! int32);
+        }
+        pass -1i32;
+    }
+
+    // Packed anonymous struct: `<{ T0, T1, ... }>`
+    if ((raw str_starts(t, "<{")) && (raw str_ends(t, "}>"))) {
+        string:pinner = raw trim_ascii(raw slice_safe(t, 2i64, t.len - 2i64));
+        List<string>:pfields = raw ll_split_top_commas(pinner);
+        int32:psum = 0i32;
+        int64:pk = 0i64;
+        while (pk < pfields.count) decreases (pfields.count - pk) {
+            int32:pfsz = raw ll_type_byte_size(pfields[pk], structs);
+            if (pfsz < 0i32) { pass -1i32; }
+            psum = psum + pfsz;
+            pk = pk + 1i64;
+        }
+        pass psum;
+    }
+
+    // Unpacked anonymous struct: `{ T0, T1, ... }` (ABI-aligned fields + tail padding)
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        string:inner2 = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        List<string>:fields = raw ll_split_top_commas(inner2);
+        int32:cur = 0i32;
+        int32:max_al = 1i32;
+        int64:k = 0i64;
+        while (k < fields.count) decreases (fields.count - k) {
+            int32:fal = raw ll_type_abi_align(fields[k], structs);
+            int32:fsz = raw ll_type_byte_size(fields[k], structs);
+            if (fsz < 0i32) { pass -1i32; }
+            if (fal > max_al) { max_al = fal; }
+            cur = raw align_up_i32(cur, fal);
+            cur = cur + fsz;
+            k = k + 1i64;
+        }
+        pass (raw align_up_i32(cur, max_al));
+    }
+
+    // Named struct type: `%Name` or `%"Name"`
+    if (raw str_starts(t, "%")) {
+        string:nt = raw ll_norm_struct_name(t);
+        int64:si = 0i64;
+        while (si < structs.count) decreases (structs.count - si) {
+            if (string_equals((<-structs)[si].name, nt)) {
+                pass (<-structs)[si].byte_size;
+            }
+            si = si + 1i64;
+        }
+    }
+    pass -1i32;
+};
+
+pub func:ll_parse_type_def = NamedStructTy(string:name, string:rhs, List<NamedStructTy>->:structs) never fails {
+    List<int32>:offs = raw list_init::<int32>(8i64);
+    List<int32>:szs  = raw list_init::<int32>(8i64);
+    List<string>:ftys = raw list_init::<string>(8i64);
+    string:norm_nm = raw ll_norm_struct_name(name);
+    string:t = raw trim_ascii(rhs);
+    if (raw str_starts(t, "type ")) {
+        t = raw trim_ascii(raw slice_safe(t, 5i64, t.len));
+    }
+    bool:packed = false;
+    if ((raw str_starts(t, "<{")) && (raw str_ends(t, "}>"))) {
+        packed = true;
+        t = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+    }
+    int32:cur = 0i32;
+    int32:max_al = 1i32;
+    bool:has_ptr = false;
+    bool:has_unk = false;
+    if ((raw str_starts(t, "{")) && (raw str_ends(t, "}"))) {
+        string:inner = raw trim_ascii(raw slice_safe(t, 1i64, t.len - 1i64));
+        List<string>:fields = raw ll_split_top_commas(inner);
+        int64:i = 0i64;
+        while (i < fields.count) decreases (fields.count - i) {
+            string:fty = raw trim_ascii(fields[i]);
+            drop list_push(@ftys, string_concat(fty, ""));
+            if (raw ll_type_contains_ptr(fty, structs)) { has_ptr = true; }
+            int32:fal = 1i32;
+            if (!packed) {
+                fal = raw ll_type_abi_align(fty, structs);
+                if (fal > max_al) { max_al = fal; }
+                cur = raw align_up_i32(cur, fal);
+            }
+            int32:fsz = raw ll_type_byte_size(fty, structs);
+            if (fsz < 0i32) {
+                has_unk = true;
+                fsz = 0i32;
+            }
+            drop list_push(@offs, cur);
+            drop list_push(@szs, fsz);
+            cur = cur + fsz;
+            i = i + 1i64;
+        }
+    } else {
+        has_unk = true;
+    }
+    if (!packed) {
+        cur = raw align_up_i32(cur, max_al);
+    }
+    int32:final_sz = cur;
+    if (has_unk) { final_sz = -1i32; }
+    pass NamedStructTy{
+        name: move(norm_nm),
+        byte_size: final_sz,
+        abi_align: max_al,
+        has_ptr_field: has_ptr,
+        has_unknown_field: has_unk,
+        field_offsets: move(offs),
+        field_sizes: move(szs),
+        field_types: move(ftys)
+    };
+};

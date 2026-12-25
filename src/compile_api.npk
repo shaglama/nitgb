@@ -1,0 +1,125 @@
+// compile_api.npk — In-Process LLVM 20.1.8 -> Sharp SM83 Compiler & Static Hardware Verifier Entry Point
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:compile_api;
+
+use "./core/manifest.npk".*;
+use "./core/span_fmt.npk".*;
+use "./ir/ll_reader.npk".*;
+use "./ir/ll_narrow.npk".*;
+use "./ir/ll_validate.npk".*;
+use "./abi/callgraph.npk".*;
+use "./abi/root_clone.npk".*;
+use "./abi/frame_alloc.npk".*;
+use "./abi/abi_lower.npk".*;
+use "./abi/bank_plan.npk".*;
+use "./codegen/asm_emitter.npk".*;
+use "./verify/hw_verifier.npk".*;
+
+pub struct:CoreCompileOutput = {
+    bool:ok;
+    string:asm_text;
+    HwVerifyReport:report;
+};
+
+pub func:compile_ll_with_raw_to_sm83 = CoreCompileOutput(
+    string:ll_text,
+    string:raw_ll_text,
+    string:toml_text,
+    string:origin_npk,
+    string:asm_out_path
+) never fails {
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(8i64);
+    CartManifest:cm = raw parse_cart_manifest(toml_text);
+    if (!cm.ok) {
+        drop list_push(@diags, raw make_diag(2002i32, true, origin_npk, 1i32, 1i32, 0i32, cm.error_msg));
+    }
+
+    int32:declared_state_bytes = raw extract_raw_ll_state_bytes(
+        raw_ll_text, cm.fn_init, cm.fn_update, cm.fn_vblank, cm.fn_stat, cm.fn_timer, cm.fn_serial, cm.fn_joypad
+    );
+    if (declared_state_bytes == 0i32) {
+        declared_state_bytes = raw extract_raw_ll_state_bytes(
+            ll_text, cm.fn_init, cm.fn_update, cm.fn_vblank, cm.fn_stat, cm.fn_timer, cm.fn_serial, cm.fn_joypad
+        );
+    }
+    if (declared_state_bytes == -2i32) {
+        drop list_push(@diags, raw make_diag(
+            2002i32, true, origin_npk, 1i32, 1i32, 0i32,
+            "NITGB-LOWER-002: GameState struct contains unsupported pointer (ptr), SIMD vector, float, or non-standard-width field"
+        ));
+        declared_state_bytes = 1i32;
+    }
+
+    LlModule:m0 = raw ll_parse_module(ll_text, origin_npk);
+    CallGraph:cg_pre = raw build_callgraph(m0, cm);
+
+    // Validate freestanding SM83 subset on `m0` BEFORE `ll_narrow_module` cuts 32/64-bit types to 16 bits!
+    List<CompilerDiag>:val_diags = raw ll_validate_freestanding(m0, cg_pre);
+    int64:vi = 0i64;
+    while (vi < val_diags.count) decreases (val_diags.count - vi) {
+        drop list_push(@diags, CompilerDiag{
+            code: val_diags[vi].code,
+            is_error: val_diags[vi].is_error,
+            file_path: string_concat(val_diags[vi].file_path, ""),
+            line: val_diags[vi].line,
+            col: val_diags[vi].col,
+            asm_line: val_diags[vi].asm_line,
+            message: string_concat(val_diags[vi].message, "")
+        });
+        vi = vi + 1i64;
+    }
+
+    LlModule:m1 = raw ll_narrow_module(m0);
+    CallGraph:cg0 = raw build_callgraph(m1, cm);
+    int64:ci = 0i64;
+    while (ci < cg0.diags.count) decreases (cg0.diags.count - ci) {
+        drop list_push(@diags, CompilerDiag{
+            code: cg0.diags[ci].code,
+            is_error: cg0.diags[ci].is_error,
+            file_path: string_concat(cg0.diags[ci].file_path, ""),
+            line: cg0.diags[ci].line,
+            col: cg0.diags[ci].col,
+            asm_line: cg0.diags[ci].asm_line,
+            message: string_concat(cg0.diags[ci].message, "")
+        });
+        ci = ci + 1i64;
+    }
+
+    LlModule:m2 = raw clone_shared_root_helpers(m1, cg0);
+    CallGraph:cg1 = raw build_callgraph(m2, cm);
+    FramePlan:fp = raw allocate_static_frames_with_state(m2, cg1, declared_state_bytes);
+    List<FnAbiSig>:sigs = raw build_module_abi(m2, fp);
+    BankPlan:bp = raw build_bank_plan(m2, cm, fp);
+    int64:bi = 0i64;
+    while (bi < bp.diags.count) decreases (bp.diags.count - bi) {
+        drop list_push(@diags, CompilerDiag{
+            code: bp.diags[bi].code,
+            is_error: bp.diags[bi].is_error,
+            file_path: string_concat(bp.diags[bi].file_path, ""),
+            line: bp.diags[bi].line,
+            col: bp.diags[bi].col,
+            asm_line: bp.diags[bi].asm_line,
+            message: string_concat(bp.diags[bi].message, "")
+        });
+        bi = bi + 1i64;
+    }
+
+    EmittedProgram:ep = raw emit_sm83_program(m2, cm, cg1, fp, sigs, bp);
+    HwVerifyReport:rep = raw run_hw_verifier(ep, cm, fp, diags, origin_npk, asm_out_path);
+
+    pass CoreCompileOutput{
+        ok: rep.ok,
+        asm_text: string_concat(ep.asm_text, ""),
+        report: move(rep)
+    };
+};
+
+pub func:compile_ll_to_sm83 = CoreCompileOutput(
+    string:ll_text,
+    string:toml_text,
+    string:origin_npk,
+    string:asm_out_path
+) never fails {
+    pass (raw compile_ll_with_raw_to_sm83(ll_text, "", toml_text, origin_npk, asm_out_path));
+};

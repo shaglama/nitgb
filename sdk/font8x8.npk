@@ -1,0 +1,116 @@
+// font8x8.npk — Redrawn 7x7 Single-Stroke Geometric Font (`$20..$5F`) (Track B, WP-10)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+//
+// Grid & Invariants (verified in `tests/unit/test_sdk_tokens.npk`):
+//   - Covers 64 ASCII glyphs (`$20` Space through `$5F` Underscore), 8 bytes per glyph (`512` bytes).
+//   - Active glyph box occupies columns `0..6` (`bits 7..1`) and rows `0..6`:
+//       * `bit 0` is `0` on every byte (`(b & 1u8) == 0u8` across all 512 bytes) for 1px horizontal spacing.
+//       * `row 7` is `0` on every glyph (`K_NITGB_FONT8X8_1BPP[g * 8 + 7] == 0u8` across all 64 glyphs) for 1px vertical spacing.
+//   - All 64 glyphs (including full-7x7 `%`, `/`, and `\`) are drawn directly on the 1-pixel single-stroke 7x7 grid
+//     (`outer stems = bits 7 & 1`, `center stem = bit 4`).
+
+mod:font8x8;
+
+use "./hw.npk".*;
+use "./ppu.npk".*;
+
+pub fixed uint8[512]:K_NITGB_FONT8X8_1BPP = [
+    // $20 ' ' .. $27 '''
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8, // 0x20 ' '
+     16u8,  16u8,  16u8,  16u8,  16u8,   0u8,  16u8,   0u8, // 0x21 '!'
+     68u8,  68u8,  68u8,   0u8,   0u8,   0u8,   0u8,   0u8, // 0x22 '"'
+     68u8, 254u8,  68u8,  68u8, 254u8,  68u8,   0u8,   0u8, // 0x23 '#'
+     16u8, 124u8, 144u8, 124u8,  18u8, 124u8,  16u8,   0u8, // 0x24 '$'
+     66u8, 164u8,  72u8,  16u8,  36u8,  74u8, 132u8,   0u8, // 0x25 '%'
+    112u8, 136u8, 112u8, 146u8, 140u8, 114u8,   0u8,   0u8, // 0x26 '&'
+     16u8,  16u8,  32u8,   0u8,   0u8,   0u8,   0u8,   0u8, // 0x27 '''
+    // $28 '(' .. $2F '/'
+      8u8,  16u8,  32u8,  32u8,  32u8,  16u8,   8u8,   0u8, // 0x28 '('
+     32u8,  16u8,   8u8,   8u8,   8u8,  16u8,  32u8,   0u8, // 0x29 ')'
+      0u8,  84u8,  56u8, 254u8,  56u8,  84u8,   0u8,   0u8, // 0x2a '*'
+      0u8,  16u8,  16u8, 124u8,  16u8,  16u8,   0u8,   0u8, // 0x2b '+'
+      0u8,   0u8,   0u8,   0u8,  16u8,  16u8,  32u8,   0u8, // 0x2c ','
+      0u8,   0u8,   0u8, 124u8,   0u8,   0u8,   0u8,   0u8, // 0x2d '-'
+      0u8,   0u8,   0u8,   0u8,   0u8,  48u8,  48u8,   0u8, // 0x2e '.'
+      2u8,   4u8,   8u8,  16u8,  32u8,  64u8, 128u8,   0u8, // 0x2f '/'
+    // $30 '0' .. $37 '7'
+    124u8, 134u8, 138u8, 146u8, 162u8, 194u8, 124u8,   0u8, // 0x30 '0'
+     16u8,  48u8,  80u8,  16u8,  16u8,  16u8, 124u8,   0u8, // 0x31 '1'
+    124u8, 130u8,   2u8,  60u8, 128u8, 128u8, 254u8,   0u8, // 0x32 '2'
+    254u8,   4u8,   8u8,  60u8,   2u8, 130u8, 124u8,   0u8, // 0x33 '3'
+      8u8,  24u8,  40u8,  72u8, 254u8,   8u8,   8u8,   0u8, // 0x34 '4'
+    254u8, 128u8, 252u8,   2u8,   2u8, 130u8, 124u8,   0u8, // 0x35 '5'
+     60u8, 128u8, 128u8, 252u8, 130u8, 130u8, 124u8,   0u8, // 0x36 '6'
+    254u8, 132u8,   8u8,  16u8,  32u8,  32u8,  32u8,   0u8, // 0x37 '7'
+    // $38 '8' .. $3F '?'
+    124u8, 130u8, 130u8, 124u8, 130u8, 130u8, 124u8,   0u8, // 0x38 '8'
+    124u8, 130u8, 130u8, 126u8,   2u8,   2u8, 124u8,   0u8, // 0x39 '9'
+      0u8,  48u8,  48u8,   0u8,  48u8,  48u8,   0u8,   0u8, // 0x3a ':'
+      0u8,  16u8,   0u8,   0u8,  16u8,  16u8,  32u8,   0u8, // 0x3b ';'
+      8u8,  16u8,  32u8,  64u8,  32u8,  16u8,   8u8,   0u8, // 0x3c '<'
+      0u8,   0u8, 124u8,   0u8, 124u8,   0u8,   0u8,   0u8, // 0x3d '='
+     32u8,  16u8,   8u8,   4u8,   8u8,  16u8,  32u8,   0u8, // 0x3e '>'
+    124u8, 130u8,   4u8,  24u8,  16u8,   0u8,  16u8,   0u8, // 0x3f '?'
+    // $40 '@' .. $47 'G'
+    124u8, 130u8, 186u8, 170u8, 184u8, 128u8, 124u8,   0u8, // 0x40 '@'
+     56u8,  68u8, 130u8, 254u8, 130u8, 130u8, 130u8,   0u8, // 0x41 'A'
+    252u8, 130u8, 130u8, 252u8, 130u8, 130u8, 252u8,   0u8, // 0x42 'B'
+    124u8, 130u8, 128u8, 128u8, 128u8, 130u8, 124u8,   0u8, // 0x43 'C'
+    248u8, 132u8, 130u8, 130u8, 130u8, 132u8, 248u8,   0u8, // 0x44 'D'
+    254u8, 128u8, 128u8, 248u8, 128u8, 128u8, 254u8,   0u8, // 0x45 'E'
+    254u8, 128u8, 128u8, 248u8, 128u8, 128u8, 128u8,   0u8, // 0x46 'F'
+    124u8, 130u8, 128u8, 158u8, 130u8, 130u8, 124u8,   0u8, // 0x47 'G'
+    // $48 'H' .. $4F 'O'
+    130u8, 130u8, 130u8, 254u8, 130u8, 130u8, 130u8,   0u8, // 0x48 'H'
+    124u8,  16u8,  16u8,  16u8,  16u8,  16u8, 124u8,   0u8, // 0x49 'I'
+     62u8,   4u8,   4u8,   4u8, 132u8, 132u8, 120u8,   0u8, // 0x4a 'J'
+    132u8, 136u8, 144u8, 224u8, 144u8, 136u8, 132u8,   0u8, // 0x4b 'K'
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 254u8,   0u8, // 0x4c 'L'
+    130u8, 198u8, 170u8, 146u8, 130u8, 130u8, 130u8,   0u8, // 0x4d 'M'
+    130u8, 194u8, 162u8, 146u8, 138u8, 134u8, 130u8,   0u8, // 0x4e 'N'
+    124u8, 130u8, 130u8, 130u8, 130u8, 130u8, 124u8,   0u8, // 0x4f 'O'
+    // $50 'P' .. $57 'W'
+    252u8, 130u8, 130u8, 252u8, 128u8, 128u8, 128u8,   0u8, // 0x50 'P'
+    124u8, 130u8, 130u8, 130u8, 146u8, 136u8, 122u8,   0u8, // 0x51 'Q'
+    252u8, 130u8, 130u8, 252u8, 136u8, 132u8, 130u8,   0u8, // 0x52 'R'
+    124u8, 130u8, 128u8, 124u8,   2u8, 130u8, 124u8,   0u8, // 0x53 'S'
+    254u8,  16u8,  16u8,  16u8,  16u8,  16u8,  16u8,   0u8, // 0x54 'T'
+    130u8, 130u8, 130u8, 130u8, 130u8, 130u8, 124u8,   0u8, // 0x55 'U'
+    130u8, 130u8, 130u8, 130u8,  68u8,  40u8,  16u8,   0u8, // 0x56 'V'
+    130u8, 130u8, 130u8, 146u8, 170u8, 198u8, 130u8,   0u8, // 0x57 'W'
+    // $58 'X' .. $5F '_'
+    130u8,  68u8,  40u8,  16u8,  40u8,  68u8, 130u8,   0u8, // 0x58 'X'
+    130u8,  68u8,  40u8,  16u8,  16u8,  16u8,  16u8,   0u8, // 0x59 'Y'
+    254u8,   4u8,   8u8,  16u8,  32u8,  64u8, 254u8,   0u8, // 0x5a 'Z'
+    120u8,  64u8,  64u8,  64u8,  64u8,  64u8, 120u8,   0u8, // 0x5b '['
+    128u8,  64u8,  32u8,  16u8,   8u8,   4u8,   2u8,   0u8, // 0x5c '\'
+     60u8,   4u8,   4u8,   4u8,   4u8,   4u8,  60u8,   0u8, // 0x5d ']'
+     16u8,  40u8,  68u8,   0u8,   0u8,   0u8,   0u8,   0u8, // 0x5e '^'
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8, 254u8,   0u8  // 0x5f '_'
+];
+
+// Maps an ASCII byte (`' '..'_'`, folding lowercase `'a'..'z'` to `'A'..'Z'`) onto tile index `base_tile + (ch - 32)`.
+pub func:ascii_to_font_tile = uint8(uint8:ascii_ch, uint8:base_tile) never fails {
+    uint8:c = ascii_ch;
+    if ((c >= 97u8) && (c <= 122u8)) {
+        c = c - 32u8;
+    }
+    if ((c < 32u8) || (c > 95u8)) {
+        c = 32u8;
+    }
+    pass (base_tile +% (c - 32u8));
+};
+
+// Uploads all 64 1bpp glyphs (`512` B -> `1,024` B 2bpp shade-3) into VRAM starting at `vram_base`
+// (e.g. `$8000` for tile `0..63` or `$8200` for tile `32..95`) under `LcdOffToken`.
+pub func:font_upload_64_lcdoff = NIL(LcdOffToken->:tok, uint16:vram_base) never fails {
+    int64:i = 0i64;
+    while (i < 512i64) decreases (512i64 - i) {
+        uint8:bits = K_NITGB_FONT8X8_1BPP[i];
+        uint16:dst = vram_base +% ((i =>! uint16) *% 2u16);
+        drop ppu_vram_put_lcdoff(tok, dst, bits);
+        drop ppu_vram_put_lcdoff(tok, dst +% 1u16, bits);
+        i = i + 1i64;
+    }
+    pass NIL;
+};

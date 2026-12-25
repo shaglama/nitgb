@@ -1,0 +1,79 @@
+// main.npk — Rung 3 Trophy Cartridge: `03_dual_lyc_hud`
+// Demonstrates hardware scanline `LYC = 16` `STAT` HBlank scroll split verified under
+// `NITGB-VERIFY-003` (`StatRoot <= 80` post-Mode-0 T-cycles!):
+//   - Scanlines `0..15` (rows 0..1): pinned HUD at `rSCX = 0`
+//   - Scanlines `16..143` (rows 2..17): parallax world scrolling at `s.world_scx`!
+// Made with Gemini 4 Carbon
+
+mod:main;
+
+use "../../sdk/lib.npk".*;
+
+
+fixed uint8[18]:K_HUD_TEXT = [76u8,89u8,67u8,61u8,49u8,54u8,32u8,83u8,80u8,76u8,73u8,84u8,32u8,82u8,69u8,65u8,68u8,89u8];
+
+pub struct:GameState = {
+    uint8:world_scx; // Offset 0 in `v_game_state` for ultra-fast 56T HBlank read!
+    uint8:frame_cnt;
+};
+
+pub func:on_init = NIL(LcdOffToken->:lcd, GameState->:s) never fails {
+    assert_static(comptime(ui_fits_20(1i32, 18i32)) == true); // "LYC=16 SPLIT READY"
+    drop font_upload_64_lcdoff(lcd, VRAM_TILES_8000);
+
+    int32:c = 0i32;
+    while (c < 18i32) decreases (18i32 - c) {
+        drop ppu_bg_put_lcdoff(lcd, 0i32, 1i32 + c, raw ascii_to_font_tile(K_HUD_TEXT[c => int64], 0u8));
+        c = c + 1i32;
+    }
+
+    // Populate 32-column repeating industrial girder band across BG rows 6 and 12
+    int32:col = 0i32;
+    while (col < 32i32) decreases (32i32 - col) {
+        drop ppu_bg_put_lcdoff(lcd, 6i32, col, 29u8);  // '=' girder
+        drop ppu_bg_put_lcdoff(lcd, 12i32, col, 3u8);  // '#' truss
+        col = col + 1i32;
+    }
+
+    s.world_scx = 0u8;
+    s.frame_cnt = 0u8;
+    drop oam_clear_all();
+    drop ppu_arm_lyc_split(16u8);
+    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BG8000 | LCDCF_OBJON | LCDCF_BGON);
+    pass NIL;
+};
+
+pub func:on_update = NIL(GameState->:s) never fails {
+    s.world_scx = s.world_scx +% 1u8;
+    s.frame_cnt = s.frame_cnt +% 1u8;
+    pass NIL;
+};
+
+pub func:on_vblank = NIL(VBlankToken->:vbl, GameState->:_~s) never fails {
+    drop oam_flush_dma(vbl);
+    // Reset `rSCX = 0` during VBlank so top HUD (LY 0..15) stays stationary!
+    drop nitgb_hw_mmio_write(R_SCX, 0u8);
+    pass NIL;
+};
+
+// `$0048` STAT LYC=16 ISR: waits for Mode-0 HBlank, then latches `s.world_scx` into `rSCX` in 56 T-cycles (<= 80 T!).
+pub func:on_stat = NIL(GameState->:s) never fails {
+    drop nitgb_hw_wait_hblank();
+    drop nitgb_hw_mmio_write(R_SCX, s.world_scx);
+    pass NIL;
+};
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds) { exit 84i32; }, (IntOverflow) { exit 83i32; },
+        (DivByZero) { exit 86i32; }, (DivOverflow) { exit 87i32; },
+        (ShiftRange) { exit 85i32; }, (LimitViolated) { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; }, (HeapOom) { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; }, (StackExhausted) { exit 97i32; },
+        (MachineFault) { exit 98i32; }, (Unreachable) { exit 95i32; },
+        (WildLeak) { exit 96i32; }, (DriverLeak) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,70 @@
+// oam.npk — Page-Aligned `$C000` Shadow OAM & HRAM `$FF80` DMA API (Track B, WP-07)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+
+mod:oam;
+
+use "./hw.npk".*;
+use "./ppu.npk".*;
+
+pub Rules<uint8>:r_oam_slot = { $ < 40u8 };
+pub Rules<uint8>:r_oam_pair = { $ < 39u8 };
+
+pub fixed uint8:OAMF_PRI   = 128u8;
+pub fixed uint8:OAMF_YFLIP = 64u8;
+pub fixed uint8:OAMF_XFLIP = 32u8;
+pub fixed uint8:OAMF_PAL1  = 16u8;
+
+pub func:oam_hide = NIL(limit<r_oam_slot> uint8:slot) never fails {
+    drop nitgb_hw_oam_set(slot, 0u8, 0u8, 0u8, 0u8);
+    pass NIL;
+};
+
+pub func:oam_clear_all = NIL() never fails {
+    uint8:s = 0u8;
+    while (s < 40u8) decreases (40i32 - (s => int32)) {
+        drop nitgb_hw_oam_set(s, 0u8, 0u8, 0u8, 0u8);
+        s = s + 1u8;
+    }
+    pass NIL;
+};
+
+pub func:oam_put_8x8 = NIL(
+    limit<r_oam_slot> uint8:slot,
+    uint8:screen_x,
+    uint8:screen_y,
+    uint8:tile,
+    uint8:attr
+) never fails {
+    // DMG OAM screen offset: OAM.Y = screen_y + 16, OAM.X = screen_x + 8
+    drop nitgb_hw_oam_set(slot, screen_y +% 16u8, screen_x +% 8u8, tile, attr);
+    pass NIL;
+};
+
+// Draws a 16x16 metasprite (using two 8x16 or four 8x8 tiles; here two side-by-side 8x16 columns
+// or top-half 8x8 pair with automatic left/right tile swap on `OAMF_XFLIP`!).
+pub func:oam_put_pair16 = NIL(
+    limit<r_oam_pair> uint8:first_slot,
+    uint8:screen_x,
+    uint8:screen_y,
+    uint8:left_tile,
+    uint8:right_tile,
+    uint8:attr
+) never fails {
+    uint8:t0 = left_tile;
+    uint8:t1 = right_tile;
+    if ((attr & OAMF_XFLIP) != 0u8) {
+        t0 = right_tile;
+        t1 = left_tile;
+    }
+    uint8:oy = screen_y +% 16u8;
+    uint8:ox = screen_x +% 8u8;
+    drop nitgb_hw_oam_set(first_slot, oy, ox, t0, attr);
+    drop nitgb_hw_oam_set(first_slot + 1u8, oy, ox +% 8u8, t1, attr);
+    pass NIL;
+};
+
+// Gated on `VBlankToken->` so OAM DMA only runs inside VBlank (`648` T-cycles in HRAM `$FF80`).
+pub func:oam_flush_dma = NIL(VBlankToken->:_~vbl) never fails {
+    drop nitgb_hw_oam_dma();
+    pass NIL;
+};

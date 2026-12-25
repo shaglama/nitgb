@@ -1,0 +1,105 @@
+// span_fmt.npk — 1-Indexed `.npk` Diagnostic Formatter & JSON Escape Helpers (Track A, WP-03)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:span_fmt;
+
+use "./intern.npk".*;
+use "./mangle.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/sm83_ir.npk".*;
+
+pub struct:CompilerDiag = {
+    int32:code;
+    bool:is_error;
+    string:file_path;
+    int32:line;
+    int32:col;
+    int32:asm_line;
+    string:message;
+};
+
+pub func:root_kind_name = string(RootKind:rk) never fails {
+    pick (rk) {
+        (RootKind.MainRoot)      { pass "MainRoot"; },
+        (RootKind.VBlankRoot)    { pass "VBlankRoot"; },
+        (RootKind.StatRoot)      { pass "StatRoot"; },
+        (RootKind.TimerRoot)     { pass "TimerRoot"; },
+        (RootKind.SerialJoyRoot) { pass "SerialJoyRoot"; }
+    }
+    pass "MainRoot";
+};
+
+pub func:json_escape = string(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    string:out = "\"";
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 34u8) {
+            out = string_concat(out, "\\\"");
+        } else {
+            if (c == 92u8) {
+                out = string_concat(out, "\\\\");
+            } else {
+                if (c == 10u8) {
+                    out = string_concat(out, "\\n");
+                } else {
+                    if (c == 13u8) {
+                        out = string_concat(out, "\\r");
+                    } else {
+                        if (c == 9u8) {
+                            out = string_concat(out, "\\t");
+                        } else {
+                            if (c < 32u8) {
+                                out = string_concat(out, string_concat("\\u00", raw hex_byte(c)));
+                            } else {
+                                out = string_concat(out, raw slice_safe(s, i, i + 1i64));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass string_concat(out, "\"");
+};
+
+pub func:format_diag_human = string(CompilerDiag->:d) never fails {
+    string:sev = "warning";
+    if (d.is_error) { sev = "error"; }
+    string:head = string_concat(d.file_path, ":");
+    head = string_concat(head, int_to_string(d.line => int64));
+    head = string_concat(head, ":");
+    head = string_concat(head, int_to_string(d.col => int64));
+    head = string_concat(head, ": ");
+    head = string_concat(head, sev);
+    head = string_concat(head, "[NITGB-");
+    head = string_concat(head, int_to_string(d.code => int64));
+    head = string_concat(head, "]: ");
+    pass string_concat(head, d.message);
+};
+
+pub func:make_diag = CompilerDiag(
+    int32:code,
+    bool:is_error,
+    string:file_path,
+    int32:line,
+    int32:col,
+    int32:asm_line,
+    string:message
+) never fails {
+    pass CompilerDiag{
+        code: code,
+        is_error: is_error,
+        file_path: string_concat(file_path, ""),
+        line: line,
+        col: col,
+        asm_line: asm_line,
+        message: string_concat(message, "")
+    };
+};
+
+pub func:format_gcc_diag = string(CompilerDiag->:d) never fails {
+    pass (raw format_diag_human(d));
+};

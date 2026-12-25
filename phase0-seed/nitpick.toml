@@ -1,0 +1,25 @@
+[project]
+name = "nitgb-seed"
+version = "0.1.0"
+edition = "2026"
+
+[build]
+entry = "src/nitgb_seed.npk"
+output = "build/nitgb_seed"
+opt-level = 0
+extra-picky = "no-wildx"
+
+[toolchain]
+llvm = "20.1.8"
+triple = "x86_64-unknown-linux-gnu"
+datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+llc-flags = ["-O0", "-filetype=obj", "-relocation-model=static"]
+llc-opt-flags = ["-O2", "-filetype=obj", "-relocation-model=static"]
+opt-flags = ["-O2", "-S"]
+sm83-opt-passes = "function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),dce"
+lld-flags = ["-static"]
+
+[dependencies]
+
+[limits]
+nofile = 1024

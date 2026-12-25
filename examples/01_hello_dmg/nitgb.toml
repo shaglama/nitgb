@@ -1,0 +1,11 @@
+# Rung 1: Hello DMG — Pure-Nitpick 32 KiB Cartridge Manifest
+[cartridge]
+title = "HELLO NITGB"
+entry = "main.npk"
+cartridge = "rom_only"
+rom_banks = 2
+tiny = true
+strict_wcet = true
+fn_init = "on_init"
+fn_update = "on_update"
+fn_vblank = "on_vblank"

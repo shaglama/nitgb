@@ -1,0 +1,177 @@
+// root_clone.npk — Per-Root Shared-Helper Function Cloner (Track D, WP-18)
+// Clones any helper reachable from `>= 2` preemption roots per ISR root (`@fn__r_vbl`, `@fn__r_stat`,
+// `@fn__r_tim`, `@fn__r_sjoy`) and rewrites its ISR call edges; `hw_verifier.npk` then checks that
+// allocated static frame slot symbols do not overlap across roots or active call-chain depths (`NITGB-VERIFY-007`).
+
+mod:root_clone;
+
+use "../core/intern.npk".*;
+use "../core/manifest.npk".*;
+use "../ir/ll_lexer.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../ir/ll_narrow.npk".*;
+use "./callgraph.npk".*;
+
+func:popcount5 = int32(int32:mask) never fails {
+    int32:c = 0i32;
+    if ((mask & ROOT_BIT_MAIN) != 0i32)   { c = c + 1i32; }
+    if ((mask & ROOT_BIT_VBLANK) != 0i32) { c = c + 1i32; }
+    if ((mask & ROOT_BIT_STAT) != 0i32)   { c = c + 1i32; }
+    if ((mask & ROOT_BIT_TIMER) != 0i32)  { c = c + 1i32; }
+    if ((mask & ROOT_BIT_SERJOY) != 0i32) { c = c + 1i32; }
+    pass c;
+};
+
+pub func:root_suffix_for_bit = string(int32:bit) never fails {
+    if (bit == ROOT_BIT_VBLANK) { pass "__r_vbl"; }
+    if (bit == ROOT_BIT_STAT)   { pass "__r_stat"; }
+    if (bit == ROOT_BIT_TIMER)  { pass "__r_tim"; }
+    if (bit == ROOT_BIT_SERJOY) { pass "__r_sjoy"; }
+    pass "";
+};
+
+func:clone_fn_with_name = LlFn(LlFn:src, string:new_name, string:callee_suf, List<string>:shared_syms) never fails {
+    List<LlBlock>:nbbs = raw list_init::<LlBlock>(src.blocks.count + 1i64);
+    int64:bi = 0i64;
+    while (bi < src.blocks.count) decreases (src.blocks.count - bi) {
+        List<LlInstr>:nins = raw list_init::<LlInstr>(src.blocks[bi].instrs.count + 1i64);
+        int64:ii = 0i64;
+        while (ii < src.blocks[bi].instrs.count) decreases (src.blocks[bi].instrs.count - ii) {
+            string:ncal = string_concat(src.blocks[bi].instrs[ii].callee, "");
+            if ((src.blocks[bi].instrs[ii].op == LlOp.Call) && (callee_suf.len > 0i64)) {
+                int64:si = 0i64;
+                while (si < shared_syms.count) decreases (shared_syms.count - si) {
+                    if (string_equals(shared_syms[si], ncal)) {
+                        ncal = string_concat(ncal, callee_suf);
+                        break;
+                    }
+                    si = si + 1i64;
+                }
+            }
+
+            List<LlOperand>:nargs = raw list_init::<LlOperand>(src.blocks[bi].instrs[ii].call_args.count + 1i64);
+            int64:ai = 0i64;
+            while (ai < src.blocks[bi].instrs[ii].call_args.count) decreases (src.blocks[bi].instrs[ii].call_args.count - ai) {
+                drop list_push(@nargs, raw copy_operand(src.blocks[bi].instrs[ii].call_args[ai]));
+                ai = ai + 1i64;
+            }
+
+            List<PhiIncoming>:nphi = raw list_init::<PhiIncoming>(src.blocks[bi].instrs[ii].phi_in.count + 1i64);
+            int64:pi = 0i64;
+            while (pi < src.blocks[bi].instrs[ii].phi_in.count) decreases (src.blocks[bi].instrs[ii].phi_in.count - pi) {
+                drop list_push(@nphi, PhiIncoming{
+                    val: raw copy_operand(src.blocks[bi].instrs[ii].phi_in[pi].val),
+                    pred_bb: string_concat(src.blocks[bi].instrs[ii].phi_in[pi].pred_bb, "")
+                });
+                pi = pi + 1i64;
+            }
+
+            List<SwitchArm>:nsw = raw list_init::<SwitchArm>(src.blocks[bi].instrs[ii].sw_arms.count + 1i64);
+            int64:wi = 0i64;
+            while (wi < src.blocks[bi].instrs[ii].sw_arms.count) decreases (src.blocks[bi].instrs[ii].sw_arms.count - wi) {
+                drop list_push(@nsw, SwitchArm{
+                    case_val: src.blocks[bi].instrs[ii].sw_arms[wi].case_val,
+                    out_of_range: src.blocks[bi].instrs[ii].sw_arms[wi].out_of_range,
+                    target_bb: string_concat(src.blocks[bi].instrs[ii].sw_arms[wi].target_bb, "")
+                });
+                wi = wi + 1i64;
+            }
+
+            drop list_push(@nins, LlInstr{
+                op: src.blocks[bi].instrs[ii].op,
+                dst: string_concat(src.blocks[bi].instrs[ii].dst, ""),
+                dst_bits: src.blocks[bi].instrs[ii].dst_bits,
+                pred: src.blocks[bi].instrs[ii].pred,
+                a: raw copy_operand(src.blocks[bi].instrs[ii].a),
+                b: raw copy_operand(src.blocks[bi].instrs[ii].b),
+                c: raw copy_operand(src.blocks[bi].instrs[ii].c),
+                gep_const_off: src.blocks[bi].instrs[ii].gep_const_off,
+                gep_idx_scale: src.blocks[bi].instrs[ii].gep_idx_scale,
+                alloca_bytes: src.blocks[bi].instrs[ii].alloca_bytes,
+                callee: move(ncal),
+                false_bb: string_concat(src.blocks[bi].instrs[ii].false_bb, ""),
+                call_args: move(nargs),
+                phi_in: move(nphi),
+                sw_arms: move(nsw),
+                raw_line: string_concat(src.blocks[bi].instrs[ii].raw_line, ""),
+                dbg_line: src.blocks[bi].instrs[ii].dbg_line,
+                dbg_col: src.blocks[bi].instrs[ii].dbg_col
+            });
+            ii = ii + 1i64;
+        }
+        drop list_push(@nbbs, LlBlock{
+            label: string_concat(src.blocks[bi].label, ""),
+            instrs: move(nins)
+        });
+        bi = bi + 1i64;
+    }
+
+    List<LlParam>:nps = raw list_init::<LlParam>(src.params.count + 1i64);
+    int64:pm = 0i64;
+    while (pm < src.params.count) decreases (src.params.count - pm) {
+        drop list_push(@nps, LlParam{
+            name: string_concat(src.params[pm].name, ""),
+            ty_str: string_concat(src.params[pm].ty_str, ""),
+            bits: src.params[pm].bits,
+            is_ptr: src.params[pm].is_ptr
+        });
+        pm = pm + 1i64;
+    }
+
+    pass LlFn{
+        llvm_name: string_concat(new_name, ""),
+        ret_ty: string_concat(src.ret_ty, ""),
+        ret_bits: src.ret_bits,
+        rom_bank: src.rom_bank,
+        params: move(nps),
+        blocks: move(nbbs)
+    };
+};
+
+pub func:clone_shared_root_helpers = LlModule(LlModule:m, CallGraph:cg) never fails {
+    List<string>:shared = raw list_init::<string>(8i64);
+    int64:i = 0i64;
+    while (i < cg.nodes.count) decreases (cg.nodes.count - i) {
+        if ((raw popcount5(cg.nodes[i].root_mask)) >= 2i32) {
+            drop list_push(@shared, string_concat(cg.nodes[i].llvm_name, ""));
+        }
+        i = i + 1i64;
+    }
+    if (shared.count == 0i64) {
+        pass (raw ll_narrow_module(m));
+    }
+
+    LlModule:copy_m = raw ll_narrow_module(m);
+    List<LlFn>:out_fns = raw list_init::<LlFn>(copy_m.fns.count + (shared.count * 2i64) + 1i64);
+
+    fixed int32[4]:isr_bits = [ROOT_BIT_VBLANK, ROOT_BIT_STAT, ROOT_BIT_TIMER, ROOT_BIT_SERJOY];
+
+    int64:fi = 0i64;
+    while (fi < copy_m.fns.count) decreases (copy_m.fns.count - fi) {
+        int32:rmask = cg.nodes[fi].root_mask;
+        int32:pc = raw popcount5(rmask);
+        string:own_suf = "";
+        if ((pc == 1i32) && ((rmask & ROOT_BIT_MAIN) == 0i32)) {
+            own_suf = raw root_suffix_for_bit(rmask);
+        }
+        drop list_push(@out_fns, raw clone_fn_with_name(copy_m.fns[fi], copy_m.fns[fi].llvm_name, own_suf, shared));
+
+        if (pc >= 2i32) {
+            int64:bi = 0i64;
+            while (bi < 4i64) decreases (4i64 - bi) {
+                int32:rbit = isr_bits[bi];
+                if ((rmask & rbit) != 0i32) {
+                    string:suf = raw root_suffix_for_bit(rbit);
+                    string:cname = string_concat(copy_m.fns[fi].llvm_name, suf);
+                    drop list_push(@out_fns, raw clone_fn_with_name(copy_m.fns[fi], cname, suf, shared));
+                }
+                bi = bi + 1i64;
+            }
+        }
+        fi = fi + 1i64;
+    }
+
+    copy_m.fns = move(out_fns);
+    pass copy_m;
+};

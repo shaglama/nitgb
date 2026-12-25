@@ -1,0 +1,106 @@
+// diag_remap.npk — `nitsm83` / `rgbasm` `FILE:LINE:COLUMN` -> `.npk` Span Remapper & Exit Classifier (Track H, WP-42)
+// Assembler diagnostic remapping & exit classification:
+//   1. Remaps `FILE:LINE:COLUMN: error|warning: TEXT` headers via `SourceMapV1`.
+//   2. Passes unlocated `error: TEXT`, leading-space continuation lines, and `N errors, so there's no ROM`
+//      through verbatim.
+//   3. Classifies `nitsm83` exit codes: `0` = ROM built, `1` = source/missing-include error,
+//      `2` = CLI error, `3` = output write failure only, `>= 10` = internal assembler fault.
+
+mod:diag_remap;
+
+use "../src/core/pool.npk".*;
+use "../src/core/intern.npk".*;
+use "../src/core/json_report.npk".*;
+use "../src/contracts/diag_catalog.npk".*;
+
+pub func:classify_assembler_exit = int32(bool:exited, int64:status) never fails {
+    if (!exited) {
+        pass 10i32;
+    }
+    if (status == 0i64) { pass 0i32; }
+    if (status == 1i64) { pass 1i32; }
+    if (status == 2i64) { pass 2i32; }
+    if (status == 3i64) { pass 3i32; }
+    if (status >= 10i64) { pass (status =>! int32); }
+    pass 1i32;
+};
+
+func:find_source_map_row = int64(List<SourceMapRow>:smap, int32:asm_ln) never fails {
+    int64:best = -1i64;
+    int32:best_dist = 999999i32;
+    int64:i = 0i64;
+    while (i < smap.count) decreases (smap.count - i) {
+        if (smap[i].asm_line == asm_ln) {
+            pass i;
+        }
+        if ((smap[i].asm_line < asm_ln) && ((asm_ln - smap[i].asm_line) <= 6i32)) {
+            int32:d = asm_ln - smap[i].asm_line;
+            if (d < best_dist) {
+                best_dist = d;
+                best = i;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass best;
+};
+
+// Extracts `error: TEXT` or `warning: TEXT` after the 3rd colon (`FILE:LINE:COLUMN: `).
+func:extract_after_file_line_col = string(string:line_text) never fails {
+    fixed uint8[]:b = string_bytes(line_text);
+    int32:colons = 0i32;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 58u8) {
+            colons = colons + 1i32;
+            if (colons == 3i32) {
+                int64:st = i + 1i64;
+                if ((st < b.len) && (b[st] == 32u8)) { st = st + 1i64; }
+                pass (raw slice_safe(line_text, st, b.len));
+            }
+        }
+        i = i + 1i64;
+    }
+    pass string_concat(line_text, "");
+};
+
+pub func:remap_assembler_stderr = string(string:stderr_text, List<SourceMapRow>:smap) never fails {
+    if (stderr_text.len == 0i64) { pass ""; }
+    StrBuf:sb = raw strbuf_new(16i64);
+    fixed uint8[]:b = string_bytes(stderr_text);
+    int64:pos = 0i64;
+
+    while (pos < b.len) decreases (b.len - pos) {
+        int64:nl = raw find_byte_from(stderr_text, 10u8, pos);
+        int64:end_p = b.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:ln = raw slice_safe(stderr_text, pos, end_p);
+        pos = end_p + 1i64;
+
+        ParsedAsmDiag:pd = raw parse_nitsm83_diag_line(ln);
+        if (pd.matched) {
+            int64:ridx = raw find_source_map_row(smap, pd.asm_line);
+            if (ridx >= 0i64) {
+                string:tail = raw extract_after_file_line_col(ln);
+                string:remapped = string_concat(smap[ridx].npk_file, ":");
+                remapped = string_concat(remapped, int_to_string(smap[ridx].npk_line => int64));
+                remapped = string_concat(remapped, ":");
+                remapped = string_concat(remapped, int_to_string(smap[ridx].npk_col => int64));
+                remapped = string_concat(remapped, ": ");
+                remapped = string_concat(remapped, tail);
+                remapped = string_concat(remapped, " [asm line ");
+                remapped = string_concat(remapped, int_to_string(pd.asm_line => int64));
+                remapped = string_concat(remapped, ", section ");
+                remapped = string_concat(remapped, string_concat(smap[ridx].section_name, "]"));
+                drop strbuf_line(@sb, remapped);
+            } else {
+                drop strbuf_line(@sb, ln);
+            }
+        } else {
+            // Verbatim pass-through for continuation lines, unlocated `error: TEXT`, and summary lines!
+            drop strbuf_line(@sb, ln);
+        }
+    }
+
+    pass (raw strbuf_finish(@sb));
+};

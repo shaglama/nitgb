@@ -1,0 +1,448 @@
+// sm83_mir.npk — Typed Sharp SM83 Machine IR, Cycle/Clobber Descriptors & Slot Load/Store Builders (Track E, WP-25)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:sm83_mir;
+
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/frame_alloc.npk".*;
+
+#[derive(Copy)]
+pub enum:Sm83Cond = {
+    Always;
+    Z;
+    NZ;
+    C;
+    NC;
+};
+
+#[derive(Copy)]
+pub enum:Sm83ItemKind = {
+    Label;
+    Insn;
+    Comment;
+};
+
+pub struct:Sm83Item = {
+    Sm83ItemKind:kind;
+    string:text;            // Label name (without `:`) or formatted instruction text (without leading indent)
+    bool:global_export;     // True -> `sym::`, False -> `sym:` (for labels)
+    int32:byte_len;         // Exact SM83 instruction encoding length (1, 2, or 3; 0 for labels/comments)
+    int32:tcycles;          // Worst-case DMG-01 T-cycles (taken branch cycles for conditional branches)
+    uint8:clob_mask;        // Bitmask of `CLOB_A..CLOB_L | CLOB_F` written by this instruction
+    uint8:push_pair_mask;   // Non-zero (`PAIR_AF/BC/DE/HL`) iff `push rr`
+    uint8:pop_pair_mask;    // Non-zero (`PAIR_AF/BC/DE/HL`) iff `pop rr`
+    bool:is_branch;         // True for `jr`/`jp` intra-function branches
+    bool:is_rel_jr;         // True while encoded as 2-byte `jr`, False once promoted to 3-byte `jp`
+    Sm83Cond:cond;
+    string:target_label;    // Destination label for `jr`/`jp`
+    bool:is_call;
+    string:callee_sym;      // Target function symbol for `call`
+    bool:is_ret;            // True for `ret` or `reti`
+    bool:is_reti;           // True for `reti`
+    bool:triggers_oam_dma;  // True for `call h_oam_dma`
+    int32:dbg_line;
+    int32:dbg_col;
+};
+
+pub struct:Sm83Fn = {
+    string:llvm_name;
+    string:asm_fn_sym;
+    string:section_name;
+    string:section_kind;    // "ROM0" or "ROMX, BANK[k]"
+    int32:bank;
+    RootKind:root;
+    bool:is_isr_wrapper;
+    string:vector_hex;      // "$0040", "$0048", etc. for ISR wrappers
+    string:npk_file;
+    List<Sm83Item>:items;
+};
+
+pub func:cond_mnemonic_prefix = string(Sm83Cond:c) never fails {
+    pick (c) {
+        (Sm83Cond.Always) { pass ""; },
+        (Sm83Cond.Z)      { pass "z, "; },
+        (Sm83Cond.NZ)     { pass "nz, "; },
+        (Sm83Cond.C)      { pass "c, "; },
+        (Sm83Cond.NC)     { pass "nc, "; }
+    }
+    pass "";
+};
+
+pub func:mir_base_item = Sm83Item(Sm83ItemKind:k, string:txt, int32:blen, int32:tc, uint8:clob, int32:ln, int32:cl) never fails {
+    pass Sm83Item{
+        kind: k,
+        text: string_concat(txt, ""),
+        global_export: false,
+        byte_len: blen,
+        tcycles: tc,
+        clob_mask: clob,
+        push_pair_mask: 0u8,
+        pop_pair_mask: 0u8,
+        is_branch: false,
+        is_rel_jr: false,
+        cond: Sm83Cond.Always,
+        target_label: "",
+        is_call: false,
+        callee_sym: "",
+        is_ret: false,
+        is_reti: false,
+        triggers_oam_dma: false,
+        dbg_line: ln,
+        dbg_col: cl
+    };
+};
+
+pub func:mir_emit_label = NIL(List<Sm83Item>->:out, string:lbl, bool:exported, int32:ln, int32:cl) never fails {
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Label, lbl, 0i32, 0i32, 0u8, ln, cl);
+    it.global_export = exported;
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_comment = NIL(List<Sm83Item>->:out, string:msg) never fails {
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Comment, msg, 0i32, 0i32, 0u8, 1i32, 1i32);
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_insn = NIL(
+    List<Sm83Item>->:out,
+    string:txt,
+    int32:blen,
+    int32:tc,
+    uint8:clob,
+    int32:ln,
+    int32:cl
+) never fails {
+    drop list_push(out, raw mir_base_item(Sm83ItemKind.Insn, txt, blen, tc, clob, ln, cl));
+    pass NIL;
+};
+
+pub func:mir_emit_jr = NIL(
+    List<Sm83Item>->:out,
+    Sm83Cond:cond,
+    string:target_lbl,
+    int32:ln,
+    int32:cl
+) never fails {
+    string:txt = string_concat("jr ", string_concat(raw cond_mnemonic_prefix(cond), target_lbl));
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, txt, 2i32, 12i32, 0u8, ln, cl);
+    it.is_branch = true;
+    it.is_rel_jr = true;
+    it.cond = cond;
+    it.target_label = string_concat(target_lbl, "");
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_call = NIL(
+    List<Sm83Item>->:out,
+    string:callee_sym,
+    uint8:clob,
+    bool:is_dma,
+    int32:ln,
+    int32:cl
+) never fails {
+    string:txt = string_concat("call ", callee_sym);
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, txt, 3i32, 24i32, clob, ln, cl);
+    it.is_call = true;
+    it.callee_sym = string_concat(callee_sym, "");
+    it.triggers_oam_dma = is_dma;
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_push = NIL(List<Sm83Item>->:out, string:pair_nm, uint8:pmask, int32:ln, int32:cl) never fails {
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, string_concat("push ", pair_nm), 1i32, 16i32, 0u8, ln, cl);
+    it.push_pair_mask = pmask;
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_pop = NIL(List<Sm83Item>->:out, string:pair_nm, uint8:pmask, int32:ln, int32:cl) never fails {
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, string_concat("pop ", pair_nm), 1i32, 12i32, pmask, ln, cl);
+    it.pop_pair_mask = pmask;
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:mir_emit_ret = NIL(List<Sm83Item>->:out, bool:is_reti_op, int32:ln, int32:cl) never fails {
+    string:mn = "ret";
+    if (is_reti_op) { mn = "reti"; }
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, mn, 1i32, 16i32, 0u8, ln, cl);
+    it.is_ret = true;
+    it.is_reti = is_reti_op;
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
+pub func:resolve_global_asm_sym = string(List<LlGlobal>:globals, string:llvm_sym) never fails {
+    int64:i = 0i64;
+    while (i < globals.count) decreases (globals.count - i) {
+        if (string_equals(globals[i].llvm_name, llvm_sym)) {
+            if (globals[i].is_constant) {
+                pass (raw mangle_rom_const(llvm_sym));
+            } else {
+                pass (raw mangle_wram_var(llvm_sym));
+            }
+        }
+        i = i + 1i64;
+    }
+    pass (raw mangle_rom_const(llvm_sym));
+};
+
+// Loads the low 8 bits of `op` into register `A` (never clobbers `B, C, D, E, H, L`!).
+pub func:mir_load_u8_to_a = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlOperand:op,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (op.kind == OpKind.Imm) {
+        int32:v = op.imm & 255i32;
+        if (v == 0i32) {
+            drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld a, ", raw hex_u8(v)), 2i32, 8i32, CLOB_A, ln, cl);
+        }
+        pass NIL;
+    }
+    if (op.kind == OpKind.Global) {
+        string:gs = raw resolve_global_asm_sym(globals, op.sym);
+        drop mir_emit_insn(out, string_concat("ld a, LOW(", string_concat(gs, ")")), 2i32, 8i32, CLOB_A, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Reg) {
+        SlotBinding:sb = raw lookup_slot_binding(ff, op.sym);
+        if (sb.is_folded_state || sb.is_alloca_buf) {
+            drop mir_emit_insn(out, string_concat("ld a, LOW(", string_concat(sb.asm_sym, ")")), 2i32, 8i32, CLOB_A, ln, cl);
+            pass NIL;
+        }
+        if (sb.in_hram) {
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+        }
+        pass NIL;
+    }
+    drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    pass NIL;
+};
+
+// Stores register `A` into the 8-bit static slot for `dst_ssa` (or low byte + zero high byte if 16-bit slot).
+pub func:mir_store_a_to_slot = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    string:dst_ssa,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (dst_ssa.len == 0i64) { pass NIL; }
+    SlotBinding:sb = raw lookup_slot_binding(ff, dst_ssa);
+    if (sb.in_hram) {
+        drop mir_emit_insn(out, string_concat("ldh [", string_concat(sb.asm_sym, "], a")), 2i32, 12i32, 0u8, ln, cl);
+        if (sb.byte_size >= 2i32) {
+            drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh [", string_concat(sb.asm_sym, " + 1], a")), 2i32, 12i32, 0u8, ln, cl);
+        }
+    } else {
+        drop mir_emit_insn(out, string_concat("ld [", string_concat(sb.asm_sym, "], a")), 3i32, 16i32, 0u8, ln, cl);
+        if (sb.byte_size >= 2i32) {
+            drop mir_emit_insn(out, "xor a", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld [", string_concat(sb.asm_sym, " + 1], a")), 3i32, 16i32, 0u8, ln, cl);
+        }
+    }
+    pass NIL;
+};
+
+// Loads a 16-bit operand `op` into `HL` (clobbers only `A`, `F` if `xor a`, and `HL`; NEVER touches `BC` or `DE`!).
+pub func:mir_load_u16_to_hl = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlOperand:op,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (op.kind == OpKind.Imm) {
+        drop mir_emit_insn(out, string_concat("ld hl, ", raw hex_u16(op.imm)), 3i32, 12i32, PAIR_HL, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Global) {
+        string:gs = raw resolve_global_asm_sym(globals, op.sym);
+        drop mir_emit_insn(out, string_concat("ld hl, ", gs), 3i32, 12i32, PAIR_HL, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Reg) {
+        SlotBinding:sb = raw lookup_slot_binding(ff, op.sym);
+        if (sb.is_folded_state || sb.is_alloca_buf) {
+            drop mir_emit_insn(out, string_concat("ld hl, ", sb.asm_sym), 3i32, 12i32, PAIR_HL, ln, cl);
+            pass NIL;
+        }
+        if (sb.byte_size == 1i32) {
+            if (sb.in_hram) {
+                drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            } else {
+                drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            }
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, "ld h, $00", 2i32, 8i32, CLOB_H, ln, cl);
+            pass NIL;
+        }
+        if (sb.in_hram) {
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, " + 1]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, " + 1]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+        }
+        pass NIL;
+    }
+    drop mir_emit_insn(out, "ld hl, $0000", 3i32, 12i32, PAIR_HL, ln, cl);
+    pass NIL;
+};
+
+// Loads a 16-bit operand `op` into `DE` (clobbers only `A` and `DE`; NEVER touches `BC` or `HL`!).
+pub func:mir_load_u16_to_de = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlOperand:op,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (op.kind == OpKind.Imm) {
+        drop mir_emit_insn(out, string_concat("ld de, ", raw hex_u16(op.imm)), 3i32, 12i32, PAIR_DE, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Global) {
+        string:gs = raw resolve_global_asm_sym(globals, op.sym);
+        drop mir_emit_insn(out, string_concat("ld de, ", gs), 3i32, 12i32, PAIR_DE, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Reg) {
+        SlotBinding:sb = raw lookup_slot_binding(ff, op.sym);
+        if (sb.is_folded_state || sb.is_alloca_buf) {
+            drop mir_emit_insn(out, string_concat("ld de, ", sb.asm_sym), 3i32, 12i32, PAIR_DE, ln, cl);
+            pass NIL;
+        }
+        if (sb.byte_size == 1i32) {
+            if (sb.in_hram) {
+                drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            } else {
+                drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            }
+            drop mir_emit_insn(out, "ld e, a", 1i32, 4i32, CLOB_E, ln, cl);
+            drop mir_emit_insn(out, "ld d, $00", 2i32, 8i32, CLOB_D, ln, cl);
+            pass NIL;
+        }
+        if (sb.in_hram) {
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld e, a", 1i32, 4i32, CLOB_E, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, " + 1]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld e, a", 1i32, 4i32, CLOB_E, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, " + 1]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+        }
+        pass NIL;
+    }
+    drop mir_emit_insn(out, "ld de, $0000", 3i32, 12i32, PAIR_DE, ln, cl);
+    pass NIL;
+};
+
+// Loads a 16-bit operand `op` into `BC` (clobbers only `A` and `BC`; NEVER touches `DE` or `HL`!).
+pub func:mir_load_u16_to_bc = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlOperand:op,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (op.kind == OpKind.Imm) {
+        drop mir_emit_insn(out, string_concat("ld bc, ", raw hex_u16(op.imm)), 3i32, 12i32, PAIR_BC, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Global) {
+        string:gs = raw resolve_global_asm_sym(globals, op.sym);
+        drop mir_emit_insn(out, string_concat("ld bc, ", gs), 3i32, 12i32, PAIR_BC, ln, cl);
+        pass NIL;
+    }
+    if (op.kind == OpKind.Reg) {
+        SlotBinding:sb = raw lookup_slot_binding(ff, op.sym);
+        if (sb.is_folded_state || sb.is_alloca_buf) {
+            drop mir_emit_insn(out, string_concat("ld bc, ", sb.asm_sym), 3i32, 12i32, PAIR_BC, ln, cl);
+            pass NIL;
+        }
+        if (sb.byte_size == 1i32) {
+            if (sb.in_hram) {
+                drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            } else {
+                drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            }
+            drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+            drop mir_emit_insn(out, "ld b, $00", 2i32, 8i32, CLOB_B, ln, cl);
+            pass NIL;
+        }
+        if (sb.in_hram) {
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+            drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(sb.asm_sym, " + 1]")), 2i32, 12i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, "]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+            drop mir_emit_insn(out, string_concat("ld a, [", string_concat(sb.asm_sym, " + 1]")), 3i32, 16i32, CLOB_A, ln, cl);
+            drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+        }
+        pass NIL;
+    }
+    drop mir_emit_insn(out, "ld bc, $0000", 3i32, 12i32, PAIR_BC, ln, cl);
+    pass NIL;
+};
+
+// Stores register pair `HL` into the static slot for `dst_ssa`.
+pub func:mir_store_hl_to_slot = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    string:dst_ssa,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (dst_ssa.len == 0i64) { pass NIL; }
+    SlotBinding:sb = raw lookup_slot_binding(ff, dst_ssa);
+    if (sb.byte_size == 1i32) {
+        drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+        if (sb.in_hram) {
+            drop mir_emit_insn(out, string_concat("ldh [", string_concat(sb.asm_sym, "], a")), 2i32, 12i32, 0u8, ln, cl);
+        } else {
+            drop mir_emit_insn(out, string_concat("ld [", string_concat(sb.asm_sym, "], a")), 3i32, 16i32, 0u8, ln, cl);
+        }
+        pass NIL;
+    }
+    if (sb.in_hram) {
+        drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, string_concat("ldh [", string_concat(sb.asm_sym, "], a")), 2i32, 12i32, 0u8, ln, cl);
+        drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, string_concat("ldh [", string_concat(sb.asm_sym, " + 1], a")), 2i32, 12i32, 0u8, ln, cl);
+    } else {
+        drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, string_concat("ld [", string_concat(sb.asm_sym, "], a")), 3i32, 16i32, 0u8, ln, cl);
+        drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+        drop mir_emit_insn(out, string_concat("ld [", string_concat(sb.asm_sym, " + 1], a")), 3i32, 16i32, 0u8, ln, cl);
+    }
+    pass NIL;
+};

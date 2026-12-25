@@ -1,0 +1,363 @@
+// bank_plan.npk — `ROM0` / `ROMX[bank]` Section Placement, Banked-Constant Same-Bank Guard & Trampoline Classifier (Track D, WP-21)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:bank_plan;
+
+use "../core/intern.npk".*;
+use "../core/manifest.npk".*;
+use "../core/span_fmt.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../contracts/abi_nitgb.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "./callgraph.npk".*;
+use "./frame_alloc.npk".*;
+
+pub struct:FnBankEntry = {
+    string:llvm_name;
+    int32:bank;           // 0 = ROM0, 1..N = ROMX, BANK[bank]
+    string:section_kind;  // "ROM0" or "ROMX, BANK[k]"
+};
+
+pub struct:BankPlan = {
+    bool:uses_trampoline;
+    List<FnBankEntry>:fns;
+    List<CompilerDiag>:diags;
+};
+
+func:lookup_banked_const_bank = int32(List<LlGlobal>->:globals, string:sym) never fails {
+    int64:i = 0i64;
+    while (i < globals.count) decreases (globals.count - i) {
+        if (string_equals((<-globals)[i].llvm_name, sym) && (<-globals)[i].is_constant && ((<-globals)[i].rom_bank != 0i32)) {
+            pass (<-globals)[i].rom_bank;
+        }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+func:str_set_has = bool(List<string>->:xs, string:s) never fails {
+    int64:i = 0i64;
+    while (i < xs.count) decreases (xs.count - i) {
+        if (string_equals((<-xs)[i], s)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:str_set_add = bool(List<string>->:xs, string:s) never fails {
+    if ((s.len == 0i64) || (raw str_set_has(xs, s))) { pass false; }
+    drop list_push(xs, string_concat(s, ""));
+    pass true;
+};
+
+func:op_is_banked_ptr = bool(LlOperand:op, List<LlGlobal>->:globals, List<string>->:banked_regs) never fails {
+    if (op.kind == OpKind.Global) {
+        pass ((raw lookup_banked_const_bank(globals, op.sym)) != 0i32);
+    }
+    if (op.kind == OpKind.Reg) {
+        pass (raw str_set_has(banked_regs, op.sym));
+    }
+    pass false;
+};
+
+func:check_op_const_bank = NIL(
+    LlOperand:op,
+    List<LlGlobal>->:globals,
+    CartManifest:cm,
+    RootKind:reader_root,
+    int32:reader_bank,
+    string:reader_fn,
+    string:source_file,
+    int32:dln,
+    int32:dcl,
+    List<CompilerDiag>->:diags
+) never fails {
+    if (op.kind != OpKind.Global) { pass NIL; }
+    int32:gbk = raw lookup_banked_const_bank(globals, op.sym);
+    if (gbk == 0i32) { pass NIL; }
+
+    if (gbk < 0i32) {
+        drop list_push(diags, raw make_diag(
+            2002i32, true, source_file, dln, dcl, 0i32,
+            string_concat("NITGB-LOWER-002: Invalid ROMX bank tag (bank must be >= 1) on constant ", op.sym)
+        ));
+        pass NIL;
+    }
+    if (cm.tiny_32k || (gbk >= cm.rom_banks) ||
+        ((cm.mapper == CartMapper.Mbc1) && ((gbk == 32i32) || (gbk == 64i32) || (gbk == 96i32)))) {
+        drop list_push(diags, raw make_diag(
+            2002i32, true, source_file, dln, dcl, 0i32,
+            string_concat("NITGB-LOWER-002: ROMX constant bank tag requires banked cartridge within rom_banks (excluding MBC1 holes): ", op.sym)
+        ));
+        pass NIL;
+    }
+    if ((reader_root != RootKind.MainRoot) || (reader_bank != gbk)) {
+        drop list_push(diags, raw make_diag(
+            2002i32, true, source_file, dln, dcl, 0i32,
+            string_concat("NITGB-LOWER-002: Banked constant ", string_concat(op.sym,
+            string_concat(" in ROMX BANK[", string_concat(int_to_string(gbk => int64),
+            string_concat("] cannot be read from ", string_concat(reader_fn,
+            string_concat(" (bank ", string_concat(int_to_string(reader_bank => int64), "); reader must be a MainRoot function in the same bank"))))))))
+        ));
+    }
+    pass NIL;
+};
+
+func:audit_fn_banked_consts = NIL(
+    LlFn:f,
+    RootKind:reader_root,
+    int32:reader_bank,
+    List<FnBankEntry>->:entries,
+    List<LlGlobal>->:globals,
+    CartManifest:cm,
+    string:source_file,
+    List<CompilerDiag>->:diags
+) never fails {
+    // 1. Check direct `@romx_b<N>` constant operands in every instruction of `f`
+    List<string>:banked_regs = raw list_init::<string>(8i64);
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            int32:dln = f.blocks[bi].instrs[ii].dbg_line;
+            int32:dcl = f.blocks[bi].instrs[ii].dbg_col;
+            drop check_op_const_bank(f.blocks[bi].instrs[ii].a, globals, cm, reader_root, reader_bank, f.llvm_name, source_file, dln, dcl, diags);
+            drop check_op_const_bank(f.blocks[bi].instrs[ii].b, globals, cm, reader_root, reader_bank, f.llvm_name, source_file, dln, dcl, diags);
+            drop check_op_const_bank(f.blocks[bi].instrs[ii].c, globals, cm, reader_root, reader_bank, f.llvm_name, source_file, dln, dcl, diags);
+            int64:ai = 0i64;
+            while (ai < f.blocks[bi].instrs[ii].call_args.count) decreases (f.blocks[bi].instrs[ii].call_args.count - ai) {
+                drop check_op_const_bank(f.blocks[bi].instrs[ii].call_args[ai], globals, cm, reader_root, reader_bank, f.llvm_name, source_file, dln, dcl, diags);
+                ai = ai + 1i64;
+            }
+            int64:pi = 0i64;
+            while (pi < f.blocks[bi].instrs[ii].phi_in.count) decreases (f.blocks[bi].instrs[ii].phi_in.count - pi) {
+                drop check_op_const_bank(f.blocks[bi].instrs[ii].phi_in[pi].val, globals, cm, reader_root, reader_bank, f.llvm_name, source_file, dln, dcl, diags);
+                pi = pi + 1i64;
+            }
+            ii = ii + 1i64;
+        }
+        bi = bi + 1i64;
+    }
+
+    // 2. Propagate pointers derived from `@romx_b<N>` constants (`Gep`, `Move`, `Select`, `Phi`) and refuse cross-bank / return escape!
+    bool:changed = true;
+    int32:guard = 8i32;
+    while (changed && (guard > 0i32)) decreases guard {
+        guard = guard - 1i32;
+        changed = false;
+        int64:b2 = 0i64;
+        while (b2 < f.blocks.count) decreases (f.blocks.count - b2) {
+            int64:i2 = 0i64;
+            while (i2 < f.blocks[b2].instrs.count) decreases (f.blocks[b2].instrs.count - i2) {
+                LlOp:op2 = f.blocks[b2].instrs[i2].op;
+                string:dst2 = string_concat(f.blocks[b2].instrs[i2].dst, "");
+                if (dst2.len > 0i64) {
+                    if ((op2 == LlOp.Gep) || (op2 == LlOp.Move)) {
+                        if (raw op_is_banked_ptr(f.blocks[b2].instrs[i2].a, globals, @banked_regs)) {
+                            if (raw str_set_add(@banked_regs, dst2)) { changed = true; }
+                        }
+                    }
+                    if (op2 == LlOp.Select) {
+                        if ((raw op_is_banked_ptr(f.blocks[b2].instrs[i2].b, globals, @banked_regs)) ||
+                            (raw op_is_banked_ptr(f.blocks[b2].instrs[i2].c, globals, @banked_regs))) {
+                            if (raw str_set_add(@banked_regs, dst2)) { changed = true; }
+                        }
+                    }
+                    if (op2 == LlOp.Phi) {
+                        int64:p2 = 0i64;
+                        while (p2 < f.blocks[b2].instrs[i2].phi_in.count) decreases (f.blocks[b2].instrs[i2].phi_in.count - p2) {
+                            if (raw op_is_banked_ptr(f.blocks[b2].instrs[i2].phi_in[p2].val, globals, @banked_regs)) {
+                                if (raw str_set_add(@banked_regs, dst2)) { changed = true; }
+                            }
+                            p2 = p2 + 1i64;
+                        }
+                    }
+                }
+                i2 = i2 + 1i64;
+            }
+            b2 = b2 + 1i64;
+        }
+    }
+
+    int64:b3 = 0i64;
+    while (b3 < f.blocks.count) decreases (f.blocks.count - b3) {
+        int64:i3 = 0i64;
+        while (i3 < f.blocks[b3].instrs.count) decreases (f.blocks[b3].instrs.count - i3) {
+            LlOp:op3 = f.blocks[b3].instrs[i3].op;
+            int32:dln3 = f.blocks[b3].instrs[i3].dbg_line;
+            int32:dcl3 = f.blocks[b3].instrs[i3].dbg_col;
+            if ((op3 == LlOp.Ret) && (raw op_is_banked_ptr(f.blocks[b3].instrs[i3].a, globals, @banked_regs))) {
+                drop list_push(diags, raw make_diag(
+                    2002i32, true, source_file, dln3, dcl3, 0i32,
+                    string_concat("NITGB-LOWER-002: Returning pointer to ROMX banked constant across bank boundary is forbidden in ", f.llvm_name)
+                ));
+            }
+            if ((op3 == LlOp.Store) && (raw op_is_banked_ptr(f.blocks[b3].instrs[i3].a, globals, @banked_regs))) {
+                drop list_push(diags, raw make_diag(
+                    2002i32, true, source_file, dln3, dcl3, 0i32,
+                    string_concat("NITGB-LOWER-002: Storing pointer to ROMX banked constant into memory is forbidden in ", f.llvm_name)
+                ));
+            }
+            if ((op3 == LlOp.Move) && ((raw find_sub_from(f.blocks[b3].instrs[i3].raw_line, "ptrtoint ", 0i64)) >= 0i64) &&
+                (raw op_is_banked_ptr(f.blocks[b3].instrs[i3].a, globals, @banked_regs))) {
+                drop list_push(diags, raw make_diag(
+                    2002i32, true, source_file, dln3, dcl3, 0i32,
+                    string_concat("NITGB-LOWER-002: ptrtoint on ROMX banked constant pointer is forbidden in ", f.llvm_name)
+                ));
+            }
+            if (op3 == LlOp.Call) {
+                int64:ca3 = 0i64;
+                while (ca3 < f.blocks[b3].instrs[i3].call_args.count) decreases (f.blocks[b3].instrs[i3].call_args.count - ca3) {
+                    if (raw op_is_banked_ptr(f.blocks[b3].instrs[i3].call_args[ca3], globals, @banked_regs)) {
+                        drop list_push(diags, raw make_diag(
+                            2002i32, true, source_file, dln3, dcl3, 0i32,
+                            string_concat("NITGB-LOWER-002: Passing pointer to ROMX banked constant as a call argument from ", string_concat(f.llvm_name,
+                            string_concat(" to ", string_concat(f.blocks[b3].instrs[i3].callee, " is forbidden (read banked constants directly in the owning function)"))))
+                        ));
+                    }
+                    ca3 = ca3 + 1i64;
+                }
+            }
+            i3 = i3 + 1i64;
+        }
+        b3 = b3 + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:build_bank_plan = BankPlan(LlModule:m, CartManifest:cm, FramePlan:fp) never fails {
+    CallGraph:cg = raw build_callgraph(m, cm);
+    List<FnBankEntry>:entries = raw list_init::<FnBankEntry>(m.fns.count + 1i64);
+    List<CompilerDiag>:bdiags = raw list_init::<CompilerDiag>(4i64);
+    bool:any_bcall = false;
+
+    int64:fi = 0i64;
+    while (fi < m.fns.count) decreases (m.fns.count - fi) {
+        bool:reachable = (fi >= cg.nodes.count) || ((cg.nodes[fi].root_mask != 0i32) && (!(raw is_hw_or_llvm_intrinsic(m.fns[fi].llvm_name))));
+        int32:bk = m.fns[fi].rom_bank;
+        if ((!reachable) && (bk < 0i32)) {
+            bk = 0i32;
+        }
+        if (reachable && (bk != 0i32)) {
+            if (bk < 0i32) {
+                drop list_push(@bdiags, raw make_diag(
+                    2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                    string_concat("NITGB-LOWER-002: Invalid ROMX bank tag (bank must be >= 1) on function ", m.fns[fi].llvm_name)
+                ));
+                bk = 0i32;
+            } else {
+                if (cm.tiny_32k) {
+                    drop list_push(@bdiags, raw make_diag(
+                        2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                        string_concat("NITGB-LOWER-002: ROMX banked function requires banked MBC cartridge (tiny = false): ", m.fns[fi].llvm_name)
+                    ));
+                    bk = 0i32;
+                } else {
+                    if (fp.fn_frames[fi].root != RootKind.MainRoot) {
+                        drop list_push(@bdiags, raw make_diag(
+                            2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                            string_concat("NITGB-LOWER-002: ISR handler/helper must reside in fixed ROM0, not switchable ROMX: ", m.fns[fi].llvm_name)
+                        ));
+                        bk = 0i32;
+                    } else {
+                        if (bk >= cm.rom_banks) {
+                            drop list_push(@bdiags, raw make_diag(
+                                2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                                string_concat("NITGB-LOWER-002: Requested ROMX bank ", string_concat(int_to_string(bk => int64),
+                                string_concat(" exceeds cartridge rom_banks (", string_concat(int_to_string(cm.rom_banks => int64),
+                                string_concat(") on ", m.fns[fi].llvm_name)))))
+                            ));
+                            bk = 1i32;
+                        } else {
+                            if ((cm.mapper == CartMapper.Mbc1) && ((bk == 32i32) || (bk == 64i32) || (bk == 96i32))) {
+                                drop list_push(@bdiags, raw make_diag(
+                                    2002i32, true, m.source_file, 1i32, 1i32, 0i32,
+                                    string_concat("NITGB-LOWER-002: MBC1 hardware cannot address bank 32/64/96 ($20/$40/$60 hole): ", m.fns[fi].llvm_name)
+                                ));
+                                bk = 1i32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        string:skind = "ROM0";
+        if (bk > 0i32) {
+            skind = string_concat("ROMX, BANK[", string_concat(int_to_string(bk => int64), "]"));
+        }
+        drop list_push(@entries, FnBankEntry{
+            llvm_name: string_concat(m.fns[fi].llvm_name, ""),
+            bank: bk,
+            section_kind: move(skind)
+        });
+        fi = fi + 1i64;
+    }
+
+    // Check cross-bank calls (trampoline needed) AND banked constant reads (`A6`: reader must be `MainRoot` in exact same `ROMX` bank!)
+    List<LlGlobal>:gcopy = raw list_init::<LlGlobal>(m.globals.count + 1i64);
+    int64:gi = 0i64;
+    while (gi < m.globals.count) decreases (m.globals.count - gi) {
+        drop list_push(@gcopy, LlGlobal{
+            valid: m.globals[gi].valid,
+            llvm_name: string_concat(m.globals[gi].llvm_name, ""),
+            is_constant: m.globals[gi].is_constant,
+            has_ptr_or_bad_ty: m.globals[gi].has_ptr_or_bad_ty,
+            has_nonzero_mut_init: m.globals[gi].has_nonzero_mut_init,
+            byte_size: m.globals[gi].byte_size,
+            rom_bank: m.globals[gi].rom_bank,
+            init_bytes: raw list_init::<uint8>(1i64)
+        });
+        gi = gi + 1i64;
+    }
+
+    fi = 0i64;
+    while (fi < m.fns.count) decreases (m.fns.count - fi) {
+        bool:reach2 = (fi >= cg.nodes.count) || ((cg.nodes[fi].root_mask != 0i32) && (!(raw is_hw_or_llvm_intrinsic(m.fns[fi].llvm_name))));
+        if (reach2) {
+            int32:caller_bk = entries[fi].bank;
+            RootKind:caller_rk = RootKind.MainRoot;
+            if (fi < fp.fn_frames.count) {
+                caller_rk = fp.fn_frames[fi].root;
+            }
+            drop audit_fn_banked_consts(m.fns[fi], caller_rk, caller_bk, @entries, @gcopy, cm, m.source_file, @bdiags);
+
+            int64:bi = 0i64;
+            while (bi < m.fns[fi].blocks.count) decreases (m.fns[fi].blocks.count - bi) {
+                int64:ii = 0i64;
+                while (ii < m.fns[fi].blocks[bi].instrs.count) decreases (m.fns[fi].blocks[bi].instrs.count - ii) {
+                    if (m.fns[fi].blocks[bi].instrs[ii].op == LlOp.Call) {
+                        string:csym = string_concat(m.fns[fi].blocks[bi].instrs[ii].callee, "");
+                        int64:ci = 0i64;
+                        while (ci < entries.count) decreases (entries.count - ci) {
+                            if (string_equals(entries[ci].llvm_name, csym)) {
+                                if (raw needs_bank_trampoline(cm.tiny_32k, caller_bk, entries[ci].bank)) {
+                                    any_bcall = true;
+                                }
+                                break;
+                            }
+                            ci = ci + 1i64;
+                        }
+                    }
+                    ii = ii + 1i64;
+                }
+                bi = bi + 1i64;
+            }
+        }
+        fi = fi + 1i64;
+    }
+
+    pass BankPlan{ uses_trampoline: any_bcall, fns: move(entries), diags: move(bdiags) };
+};
+
+pub func:lookup_fn_bank = int32(BankPlan:bp, string:llvm_name) never fails {
+    int64:i = 0i64;
+    while (i < bp.fns.count) decreases (bp.fns.count - i) {
+        if (string_equals(bp.fns[i].llvm_name, llvm_name)) {
+            pass bp.fns[i].bank;
+        }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};

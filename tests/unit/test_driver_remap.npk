@@ -1,0 +1,128 @@
+// test_driver_remap.npk — Unit Suite for Assembler Stderr Remapper, Exit Codes & External 48-Byte Logo Patcher (WP-44)
+
+mod:test_driver_remap;
+
+use "../../lib/nsys.npk".{sys_pid_tag};
+use "../../lib/nproc.npk".*;
+use "../../src/core/intern.npk".*;
+use "../../src/core/json_report.npk".*;
+use "../../driver/diag_remap.npk".*;
+use "../../driver/logo_patch.npk".*;
+use "../../driver/pipeline.npk".{create_private_tmpdir, unlink_if_exists, rmdir_if_exists};
+
+func:main = int32(cstring[]:_~argv) {
+    // 1. `FILE:LINE:COLUMN` remapping + verbatim pass-through of unlocated/continuation/summary lines
+    List<SourceMapRow>:smap = raw list_init::<SourceMapRow>(4i64);
+    drop list_push(@smap, SourceMapRow{
+        asm_line: 142i32,
+        section_name: "Code_f_player_tick",
+        npk_file: "examples/game.npk",
+        npk_line: 58i32,
+        npk_col: 9i32
+    });
+
+    string:raw_err = "out/game.asm:142:5: error: relative jump out of range\n  142 |     jr .l_far\n      |     ^~~~~~~~~\nerror: section 'ROM0_Big' does not fit\n2 errors, so there's no ROM\n";
+    string:remapped = raw remap_assembler_stderr(raw_err, smap);
+
+    if ((raw find_sub_from(remapped, "examples/game.npk:58:9: error: relative jump out of range [asm line 142, section Code_f_player_tick]", 0i64)) < 0i64) {
+        exit 10i32;
+    }
+    if ((raw find_sub_from(remapped, "  142 |     jr .l_far", 0i64)) < 0i64) {
+        exit 11i32;
+    }
+    if ((raw find_sub_from(remapped, "error: section 'ROM0_Big' does not fit", 0i64)) < 0i64) {
+        exit 12i32;
+    }
+    if ((raw find_sub_from(remapped, "2 errors, so there's no ROM", 0i64)) < 0i64) {
+        exit 13i32;
+    }
+
+    // 2. Exit code classification (`0, 1, 2, 3, >=10`)
+    if ((raw classify_assembler_exit(true, 0i64)) != 0i32)   { exit 14i32; }
+    if ((raw classify_assembler_exit(true, 1i64)) != 1i32)   { exit 15i32; }
+    if ((raw classify_assembler_exit(true, 2i64)) != 2i32)   { exit 16i32; }
+    if ((raw classify_assembler_exit(true, 3i64)) != 3i32)   { exit 17i32; }
+    if ((raw classify_assembler_exit(true, 12i64)) != 12i32) { exit 18i32; }
+    if ((raw classify_assembler_exit(false, 0i64)) != 10i32) { exit 19i32; }
+
+    // 3. Zero-logo verification & external 48-byte `--boot-logo-file` patcher in an exclusive `getrandom` mode-0700 directory
+    string:ptag = (sys_pid_tag()) ?| "00000000";
+    string:tdir = raw create_private_tmpdir(ptag);
+    if (tdir.len == 0i64) { exit 20i32; }
+
+    string:rom_p  = string_concat(tdir, "/zero_rom.gb");
+    string:bad_p  = string_concat(tdir, "/bad_logo16.bin");
+    string:good_p = string_concat(tdir, "/ext_logo48.bin");
+    defer {
+        drop unlink_if_exists(rom_p);
+        drop unlink_if_exists(bad_p);
+        drop unlink_if_exists(good_p);
+        drop rmdir_if_exists(tdir);
+    }
+
+    wild int8->:rom_buf = calloc(1i64, 32768i64);
+    string:zero_rom = string_concat(string_from_bytes(rom_buf, 32768i64), "");
+    dalloc(rom_buf);
+
+    Result<cstring>:rp = to_cstring(rom_p);
+    if (rp.is_error) { exit 20i32; }
+    Result<NIL>:w0 = write_file(rp.value, zero_rom);
+    if (w0.is_error) { exit 21i32; }
+
+    RomAuditInfo:a0 = raw audit_rom_binary(rom_p, 2i32, 0i32, "nitsm83");
+    if ((!a0.valid) || (!a0.logo_zeroed_48b) || (a0.size_bytes != 32768i32)) {
+        exit 22i32;
+    }
+
+    // Wrong-sized external logo file (16 B != 48 B) must return CLI error `2`
+    Result<cstring>:bad_lp = to_cstring(bad_p);
+    if (bad_lp.is_error) { exit 23i32; }
+    Result<NIL>:wb = write_file(bad_lp.value, "0123456789ABCDEF");
+    if (wb.is_error) { exit 23i32; }
+    if ((raw patch_external_boot_logo(rom_p, bad_p)) != 2i32) {
+        exit 24i32;
+    }
+
+    // Valid 48-byte user-supplied external synthetic pattern (`'#'` * 48 — zero Nintendo bytes)
+    Result<cstring>:ok_lp = to_cstring(good_p);
+    if (ok_lp.is_error) { exit 25i32; }
+    Result<NIL>:wg = write_file(ok_lp.value, "################################################");
+    if (wg.is_error) { exit 25i32; }
+    if ((raw patch_external_boot_logo(rom_p, good_p)) != 0i32) {
+        exit 26i32;
+    }
+
+    RomAuditInfo:a1 = raw audit_rom_binary(rom_p, 2i32, 0i32, "nitsm83");
+    if ((!a1.valid) || a1.logo_zeroed_48b) {
+        exit 27i32;
+    }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EProcArgs)         { exit 61i32; },
+        (EProcSpawn)        { exit 62i32; },
+        (EProcDeadline)     { exit 63i32; },
+        (EProcWait)         { exit 64i32; },
+        (BadPath)           { exit 65i32; },
+        (DeadlineExceeded)  { exit 66i32; },
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

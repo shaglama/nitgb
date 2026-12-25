@@ -1,0 +1,78 @@
+// gfx.npk — Pure-Nitpick `comptime` 2bpp Tile Encoders & 20-Column Screen Bounds (Track B, WP-10)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+// Encodes 8-pixel 2bpp DMG bitplanes at compile time into flat ROM constants (zero Python scripts!).
+
+mod:gfx;
+
+use "./hw.npk".*;
+use "./ppu.npk".*;
+
+// Compile-time 20-column DMG screen width verifier (CARBON CORE Bug #8 prevention:
+// `col 6 + len 15 == 21 > 20` fails `assert_static(comptime(ui_fits_20(col, len)))`!).
+pub comptime func:ui_fits_20 = bool(int32:col, int32:len) {
+    if ((col < 0i32) || (len < 0i32)) { pass false; }
+    pass ((col + len) <= 20i32);
+};
+
+pub comptime func:ui_fits_18_rows = bool(int32:row, int32:rows) {
+    if ((row < 0i32) || (rows < 0i32)) { pass false; }
+    pass ((row + rows) <= 18i32);
+};
+
+// Pure-Nitpick `comptime` 2bpp row bitplane encoders:
+// Input `packed_row` packs 8 2-bit pixels `(p7..p0)` from MSB to LSB (`p7` in bits 15..14, `p0` in bits 1..0).
+// Output `row_lo_i64` = low bitplane byte (`0..255`), `row_hi_i64` = high bitplane byte (`0..255`).
+pub comptime func:row_lo_i64 = int64(int64:packed_row) {
+    int64:out = 0i64;
+    int64:px = 0i64;
+    while (px < 8i64) decreases (8i64 - px) {
+        int64:shift = (7i64 - px) * 2i64;
+        int64:shade = (packed_row >> shift) & 3i64;
+        if ((shade & 1i64) != 0i64) {
+            out = out | (1i64 << (7i64 - px));
+        }
+        px = px + 1i64;
+    }
+    pass out;
+};
+
+pub comptime func:row_hi_i64 = int64(int64:packed_row) {
+    int64:out = 0i64;
+    int64:px = 0i64;
+    while (px < 8i64) decreases (8i64 - px) {
+        int64:shift = (7i64 - px) * 2i64;
+        int64:shade = (packed_row >> shift) & 3i64;
+        if ((shade & 2i64) != 0i64) {
+            out = out | (1i64 << (7i64 - px));
+        }
+        px = px + 1i64;
+    }
+    pass out;
+};
+
+// Packs 8 explicit pixel shades `(p7..p0 in 0..3)` into a 16-bit packed row word at `comptime`.
+pub comptime func:pack_px8 = int64(
+    int64:p7, int64:p6, int64:p5, int64:p4,
+    int64:p3, int64:p2, int64:p1, int64:p0
+) {
+    pass (((p7 & 3i64) << 14i64) | ((p6 & 3i64) << 12i64) |
+          ((p5 & 3i64) << 10i64) | ((p4 & 3i64) << 8i64)  |
+          ((p3 & 3i64) << 6i64)  | ((p2 & 3i64) << 4i64)  |
+          ((p1 & 3i64) << 2i64)  | (p0 & 3i64));
+};
+
+// Expands a 1bpp glyph byte into 2bpp shade-3 foreground (`lo = bits, hi = bits`) in VRAM while LCD is off.
+pub func:gfx_write_1bpp_row_shade3 = NIL(LcdOffToken->:tok, uint16:vram_addr, uint8:row_bits) never fails {
+    drop ppu_vram_put_lcdoff(tok, vram_addr, row_bits);
+    drop ppu_vram_put_lcdoff(tok, vram_addr +% 1u16, row_bits);
+    pass NIL;
+};
+
+// Compile-time `$9800` BG and `$9C00` Window VRAM address calculators (`row in 0..31`, `col in 0..31`).
+pub comptime func:bg_map_addr = int64(int64:row, int64:col) {
+    pass (38912i64 + (row * 32i64) + col);
+};
+
+pub comptime func:win_map_addr = int64(int64:row, int64:col) {
+    pass (39936i64 + (row * 32i64) + col);
+};

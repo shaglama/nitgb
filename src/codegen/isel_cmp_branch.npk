@@ -1,0 +1,275 @@
+// isel_cmp_branch.npk — Branchless 20-Mode `i8`/`i16` `ICmp`, `Select`, `CondBr`, `Switch` & `Ret` Selector (Track E, WP-27)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Sharp SM83 lacks `S` (Sign) and `P/V` (Overflow) flags; signed comparisons use `$80` / `$8000`
+// sign-bit bias so every predicate reduces cleanly to exact `Z` and `C` flag algebra!
+
+mod:isel_cmp_branch;
+
+use "../core/mangle.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "./sm83_mir.npk".*;
+
+// Materializes `CY` (`invert == false` -> `1` if `CY=1`, `invert == true` -> `1` if `CY=0`) into `A`.
+func:emit_cy_to_bool_a = NIL(List<Sm83Item>->:out, bool:invert, int32:ln, int32:cl) never fails {
+    drop mir_emit_insn(out, "ld a, $00", 2i32, 8i32, CLOB_A, ln, cl);
+    drop mir_emit_insn(out, "rla", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+    if (invert) {
+        drop mir_emit_insn(out, "xor $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+    }
+    pass NIL;
+};
+
+pub func:isel_icmp_or_select = bool(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+
+    if (ins.op == LlOp.ICmp) {
+        if (ins.a.bit_width <= 8i32) {
+            drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+            if (ins.a.bit_width == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+            drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+            if (ins.a.bit_width == 1i32) {
+                drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+            }
+
+            pick (ins.pred) {
+                (CmpPred.Eq) {
+                    drop mir_emit_insn(out, "sub b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "add a, $FF", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, true, ln, cl);
+                },
+                (CmpPred.Ne) {
+                    drop mir_emit_insn(out, "sub b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "add a, $FF", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, false, ln, cl);
+                },
+                (CmpPred.Ult) {
+                    drop mir_emit_insn(out, "cp b", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, false, ln, cl);
+                },
+                (CmpPred.Uge) {
+                    drop mir_emit_insn(out, "cp b", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, true, ln, cl);
+                },
+                (CmpPred.Ugt) {
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "cp c", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, false, ln, cl);
+                },
+                (CmpPred.Ule) {
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "cp c", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, true, ln, cl);
+                },
+                (CmpPred.Slt) {
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                    drop mir_emit_insn(out, "ld a, c", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "cp b", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, false, ln, cl);
+                },
+                (CmpPred.Sge) {
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                    drop mir_emit_insn(out, "ld a, c", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "cp b", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, true, ln, cl);
+                },
+                (CmpPred.Sgt) {
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "cp c", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, false, ln, cl);
+                },
+                (CmpPred.Sle) {
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "ld c, a", 1i32, 4i32, CLOB_C, ln, cl);
+                    drop mir_emit_insn(out, "ld a, b", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                    drop mir_emit_insn(out, "cp c", 1i32, 4i32, CLOB_F, ln, cl);
+                    drop emit_cy_to_bool_a(out, true, ln, cl);
+                }
+            }
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+            pass true;
+        }
+
+        // 16-bit `ICmp` (`LHS` in `HL`, `RHS` in `DE`)
+        drop mir_load_u16_to_de(out, ff, globals, ins.b, ln, cl);
+        drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+        pick (ins.pred) {
+            (CmpPred.Eq) {
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "or b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "add a, $FF", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, true, ln, cl);
+            },
+            (CmpPred.Ne) {
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld b, a", 1i32, 4i32, CLOB_B, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "or b", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "add a, $FF", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, false, ln, cl);
+            },
+            (CmpPred.Ult) {
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, false, ln, cl);
+            },
+            (CmpPred.Uge) {
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, true, ln, cl);
+            },
+            (CmpPred.Ugt) {
+                drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub l", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, h", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, false, ln, cl);
+            },
+            (CmpPred.Ule) {
+                drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub l", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, h", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, true, ln, cl);
+            },
+            (CmpPred.Slt) {
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, false, ln, cl);
+            },
+            (CmpPred.Sge) {
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, true, ln, cl);
+            },
+            (CmpPred.Sgt) {
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+                drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub l", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, h", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, false, ln, cl);
+            },
+            (CmpPred.Sle) {
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "xor $80", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld d, a", 1i32, 4i32, CLOB_D, ln, cl);
+                drop mir_emit_insn(out, "ld a, e", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sub l", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop mir_emit_insn(out, "ld a, d", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, "sbc a, h", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+                drop emit_cy_to_bool_a(out, true, ln, cl);
+            }
+        }
+        drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.Select) {
+        int32:lbl_seq = <-uid_counter;
+        <-uid_counter = lbl_seq + 1i32;
+        string:l_false = string_concat(".l_self_", int_to_string(lbl_seq => int64));
+        string:l_done  = string_concat(".l_seld_", int_to_string(lbl_seq => int64));
+        drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.Z, l_false, ln, cl);
+        if (ins.dst_bits <= 8i32) {
+            drop mir_load_u8_to_a(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, l_done, ln, cl);
+            drop mir_emit_label(out, l_false, false, ln, cl);
+            drop mir_load_u8_to_a(out, ff, globals, ins.c, ln, cl);
+            drop mir_emit_label(out, l_done, false, ln, cl);
+            drop mir_store_a_to_slot(out, ff, ins.dst, ln, cl);
+        } else {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.b, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, l_done, ln, cl);
+            drop mir_emit_label(out, l_false, false, ln, cl);
+            drop mir_load_u16_to_hl(out, ff, globals, ins.c, ln, cl);
+            drop mir_emit_label(out, l_done, false, ln, cl);
+            drop mir_store_hl_to_slot(out, ff, ins.dst, ln, cl);
+        }
+        pass true;
+    }
+
+    if (ins.op == LlOp.RetVoid) {
+        drop mir_emit_ret(out, false, ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.Ret) {
+        if (ins.dst_bits <= 8i32) {
+            drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        } else {
+            drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+        }
+        drop mir_emit_ret(out, false, ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.Unreachable) {
+        drop mir_emit_ret(out, false, ln, cl);
+        pass true;
+    }
+
+    pass false;
+};

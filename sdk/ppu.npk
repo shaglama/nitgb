@@ -1,0 +1,164 @@
+// ppu.npk — Capability-Gated VRAM, Tilemaps, PaletteGuard & Dual STAT LYC Splits (Track B, WP-06)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+// Makes Mode 2/3 VRAM corruption and off-screen 20-column HUD clipping uncompilable.
+
+mod:ppu;
+
+use "./hw.npk".*;
+
+pub Rules<int32>:r_vis_col = { $ >= 0i32, $ < 20i32 };
+pub Rules<int32>:r_vis_row = { $ >= 0i32, $ < 18i32 };
+pub Rules<int32>:r_bg_col  = { $ >= 0i32, $ < 32i32 };
+pub Rules<int32>:r_bg_row  = { $ >= 0i32, $ < 32i32 };
+
+// `hidden`-field hardware capability tokens:
+//   - `LcdOffToken` can only be obtained by calling `ppu_disable_lcd()` (which safely turns LCD off)
+//     or via the `on_init(LcdOffToken->, GameState->)` entry hook.
+//   - `VBlankToken` has NO public constructor in `libnitgb`: user code can only receive `VBlankToken->`
+//     as the first parameter of the `$0040` `on_vblank(VBlankToken->, GameState->)` ISR hook!
+//   - `HBlankToken` can only be obtained after spinning until `rSTAT` enters Mode 0 (`ppu_wait_and_mint_hblank()`).
+pub struct:LcdOffToken = {
+    hidden bool:active;
+};
+
+pub struct:VBlankToken = {
+    hidden int32:budget_rem;
+};
+
+pub struct:HBlankToken = {
+    hidden uint8:budget_rem;
+};
+
+// Restores canonical palettes on sub-screen exit (prevents CARBON CORE Bug #7 `$D0` leak!)
+pub struct:PaletteGuard = {
+    hidden uint8:active;
+};
+
+// Safely disables LCD (skips `rLY >= 144` spin if `rLCDC.7 == 0` so bare-$0100 emulators never hang)
+// and mints `LcdOffToken`.
+pub func:ppu_disable_lcd = LcdOffToken() never fails {
+    uint8:lcdc = raw nitgb_hw_mmio_read(R_LCDC);
+    if ((lcdc & LCDCF_ON) != 0u8) {
+        int32:guard = 16384i32;
+        while (guard > 0i32) decreases guard {
+            uint8:ly = raw nitgb_hw_mmio_read(R_LY);
+            if (ly >= 144u8) { break; }
+            guard = guard - 1i32;
+        }
+        drop nitgb_hw_mmio_write(R_LCDC, 0u8);
+    }
+    pass LcdOffToken{ active: true };
+};
+
+pub func:ppu_enable_lcd = NIL(move LcdOffToken:_~tok, uint8:lcdc_flags) never fails {
+    drop nitgb_hw_mmio_write(R_BGP, PAL_DEFAULT_BGP);
+    drop nitgb_hw_mmio_write(R_OBP0, PAL_DEFAULT_OBP0);
+    drop nitgb_hw_mmio_write(R_OBP1, PAL_DEFAULT_OBP1);
+    drop nitgb_hw_mmio_write(R_LCDC, lcdc_flags | LCDCF_ON);
+    pass NIL;
+};
+
+// Spins on `rSTAT & $03` until PPU enters Mode 0 (HBlank) and mints `HBlankToken` (`80` T-cycle post-wait budget).
+pub func:ppu_wait_and_mint_hblank = HBlankToken() never fails {
+    drop nitgb_hw_wait_hblank();
+    pass HBlankToken{ budget_rem: 80u8 };
+};
+
+pub func:ppu_vram_put_lcdoff = NIL(LcdOffToken->:_~tok, uint16:addr, uint8:val) never fails {
+    drop nitgb_hw_vram_write(addr, val);
+    pass NIL;
+};
+
+pub func:ppu_vram_put_vblank = NIL(VBlankToken->:_~vbl, uint16:addr, uint8:val) never fails {
+    drop nitgb_hw_vram_write(addr, val);
+    pass NIL;
+};
+
+pub func:ppu_bg_put_lcdoff = NIL(
+    LcdOffToken->:_~tok,
+    limit<r_bg_row> int32:row,
+    limit<r_bg_col> int32:col,
+    uint8:tile
+) never fails {
+    uint16:off = (((row =>! uint16) << 5u16) | (col =>! uint16));
+    drop nitgb_hw_vram_write(VRAM_BGMAP_9800 +% off, tile);
+    pass NIL;
+};
+
+pub func:ppu_win_put_lcdoff = NIL(
+    LcdOffToken->:_~tok,
+    limit<r_vis_row> int32:row,
+    limit<r_vis_col> int32:col,
+    uint8:tile
+) never fails {
+    uint16:off = (((row =>! uint16) << 5u16) | (col =>! uint16));
+    drop nitgb_hw_vram_write(VRAM_WINMAP_9C00 +% off, tile);
+    pass NIL;
+};
+
+pub func:ppu_bg_put_vblank = NIL(
+    VBlankToken->:_~vbl,
+    limit<r_bg_row> int32:row,
+    limit<r_bg_col> int32:col,
+    uint8:tile
+) never fails {
+    uint16:off = (((row =>! uint16) << 5u16) | (col =>! uint16));
+    drop nitgb_hw_vram_write(VRAM_BGMAP_9800 +% off, tile);
+    pass NIL;
+};
+
+pub func:ppu_win_put_vblank = NIL(
+    VBlankToken->:_~vbl,
+    limit<r_vis_row> int32:row,
+    limit<r_vis_col> int32:col,
+    uint8:tile
+) never fails {
+    uint16:off = (((row =>! uint16) << 5u16) | (col =>! uint16));
+    drop nitgb_hw_vram_write(VRAM_WINMAP_9C00 +% off, tile);
+    pass NIL;
+};
+
+pub func:ppu_set_scroll = NIL(uint8:scx, uint8:scy) never fails {
+    drop nitgb_hw_mmio_write(R_SCX, scx);
+    drop nitgb_hw_mmio_write(R_SCY, scy);
+    pass NIL;
+};
+
+pub func:ppu_set_window = NIL(uint8:wx_plus7, uint8:wy) never fails {
+    drop nitgb_hw_mmio_write(R_WX, wx_plus7);
+    drop nitgb_hw_mmio_write(R_WY, wy);
+    pass NIL;
+};
+
+pub func:ppu_arm_lyc_split = NIL(uint8:lyc_line) never fails {
+    drop nitgb_hw_mmio_write(R_LYC, lyc_line);
+    drop nitgb_hw_mmio_write(R_STAT, 64u8); // STATF_LYC ($40)
+    pass NIL;
+};
+
+pub func:ppu_hblank_set_lcdc_scx = NIL(HBlankToken->:_~hb, uint8:lcdc, uint8:scx) never fails {
+    drop nitgb_hw_mmio_write(R_LCDC, lcdc);
+    drop nitgb_hw_mmio_write(R_SCX, scx);
+    pass NIL;
+};
+
+pub func:ppu_push_palettes = PaletteGuard(uint8:bgp, uint8:obp0, uint8:obp1) never fails {
+    drop nitgb_hw_mmio_write(R_BGP, bgp);
+    drop nitgb_hw_mmio_write(R_OBP0, obp0);
+    drop nitgb_hw_mmio_write(R_OBP1, obp1);
+    pass PaletteGuard{ active: 1u8 };
+};
+
+pub func:ppu_pop_palettes = NIL(move PaletteGuard:_~g) never fails {
+    drop nitgb_hw_mmio_write(R_BGP, PAL_DEFAULT_BGP);
+    drop nitgb_hw_mmio_write(R_OBP0, PAL_DEFAULT_OBP0);
+    drop nitgb_hw_mmio_write(R_OBP1, PAL_DEFAULT_OBP1);
+    pass NIL;
+};
+
+pub func:ppu_restore_default_palettes = NIL() never fails {
+    drop nitgb_hw_mmio_write(R_BGP, PAL_DEFAULT_BGP);
+    drop nitgb_hw_mmio_write(R_OBP0, PAL_DEFAULT_OBP0);
+    drop nitgb_hw_mmio_write(R_OBP1, PAL_DEFAULT_OBP1);
+    pass NIL;
+};

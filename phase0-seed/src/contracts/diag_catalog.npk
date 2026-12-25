@@ -1,0 +1,95 @@
+// diag_catalog.npk — Frozen Phase-0 Diagnostic Codes, `nitsm83` Identifier
+// Reserved-Word Shield Validator, and `FILE:LINE:COLUMN` Diagnostic Parser.
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+
+mod:diag_catalog;
+
+pub enum:NitGbDiagCode = {
+    IsrUnsavedFlagsOrRegs  = 1001; // NITGB-VERIFY-001: ISR mutates AF/regs without push/pop
+    VBlankWcetExceeded     = 1002; // NITGB-VERIFY-002: VBlankISR > 4560 T-cycles
+    HBlankWcetExceeded     = 1003; // NITGB-VERIFY-003: StatISR post-Mode-0 > 80 T-cycles
+    Rom0VectorOverlap      = 1004; // NITGB-VERIFY-004: Unreserved ROM0 $0000-$0067 / $0100-$014F
+    HeaderLogoNonZero      = 1005; // NITGB-VERIFY-005: $0104-$0133 non-zero without --boot-logo-file
+    CrossBankDirectCall    = 1006; // NITGB-VERIFY-006: ROMX bank B1 calls bank B2 without f_nitgb_bcall
+    PreemptionFrameOverlap = 1007; // NITGB-VERIFY-007: Static frame map exceeds HRAM/WRAM0 or overlaps across roots/depths
+    UnsupportedRecursion   = 2001; // NITGB-LOWER-001: Cycle in static-frame call graph
+    UnsupportedIrOp        = 2002; // NITGB-LOWER-002: Float/heap/SIMD/32-bit/external op outside freestanding subset
+    Nitsm83AssembleError   = 3001; // NITGB-ASM-001: Remapped diagnostic from nitsm83 stderr
+};
+
+// `nitsm83` / RGBDS reserved-word shield:
+// ~150 case-insensitive reserved words (`a`, `b`, `hl`, `sp`, `set`, `load`, `bank`, `div`, `for`, `section`, ...)
+// cannot name any label or constant. Every generated symbol MUST begin with one of the 5 approved prefixes:
+//   `f_` (functions), `k_` (ROM constants/EQU), `v_` (WRAM0 variables), `h_` (HRAM variables), `.l_` (local BB labels).
+pub func:has_safe_nitsm83_prefix = bool(string:sym) never fails {
+    fixed uint8[]:b = string_bytes(sym);
+    if (b.len >= 3i64) {
+        if ((b[0i64] == 46u8) && (b[1i64] == 108u8) && (b[2i64] == 95u8)) {
+            pass true; // ".l_"
+        }
+    }
+    if (b.len >= 2i64) {
+        uint8:c0 = b[0i64];
+        uint8:c1 = b[1i64];
+        if (c1 == 95u8) { // '_'
+            if ((c0 == 102u8) || (c0 == 107u8) || (c0 == 118u8) || (c0 == 104u8)) {
+                pass true; // "f_", "k_", "v_", "h_"
+            }
+        }
+    }
+    pass false;
+};
+
+pub struct:ParsedAsmDiag = {
+    bool:matched;
+    int32:asm_line;
+    int32:asm_col;
+    bool:is_error;
+};
+
+// Parses `nitsm83` / `rgbasm` machine-readable diagnostic header:
+//   `FILE:LINE:COLUMN: error: TEXT` or `FILE:LINE:COLUMN: warning: TEXT`
+// Extracts 1-based `LINE` and `COLUMN` so `nitgb` remaps them to `.npk` `SourceLoc`.
+pub func:parse_nitsm83_diag_line = ParsedAsmDiag(string:line_text) never fails {
+    fixed uint8[]:b = string_bytes(line_text);
+    int64:n = b.len;
+    if ((n == 0i64) || (b[0i64] == 32u8)) {
+        pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
+    }
+    int64:c1 = -1i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((c1 < 0i64) && (b[i] == 58u8)) {
+            c1 = i;
+        }
+        i = i + 1i64;
+    }
+    if ((c1 <= 0i64) || ((c1 + 4i64) >= n)) {
+        pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
+    }
+    int32:ln = 0i32;
+    int64:p = c1 + 1i64;
+    int32:ln_digits = 0i32;
+    while ((p < n) && (b[p] >= 48u8) && (b[p] <= 57u8) && (ln < 1000000i32)) decreases (n - p) {
+        ln = (ln * 10i32) + ((b[p] - 48u8) => int32);
+        ln_digits = ln_digits + 1i32;
+        p = p + 1i64;
+    }
+    if ((ln_digits == 0i32) || (p >= n) || (b[p] != 58u8)) {
+        pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
+    }
+    p = p + 1i64;
+    int32:cl = 0i32;
+    int32:cl_digits = 0i32;
+    while ((p < n) && (b[p] >= 48u8) && (b[p] <= 57u8) && (cl < 60000i32)) decreases (n - p) {
+        cl = (cl * 10i32) + ((b[p] - 48u8) => int32);
+        cl_digits = cl_digits + 1i32;
+        p = p + 1i64;
+    }
+    if ((cl_digits == 0i32) || ((p + 2i64) >= n) || (b[p] != 58u8) || (b[p + 1i64] != 32u8)) {
+        pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
+    }
+    bool:err_flag = ((p + 7i64) < n) && (b[p + 2i64] == 101u8) && (b[p + 3i64] == 114u8);
+    pass ParsedAsmDiag{ matched: true, asm_line: ln, asm_col: cl, is_error: err_flag };
+};

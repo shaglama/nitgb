@@ -1,0 +1,82 @@
+// main.npk — Rung 6 Flagship Trophy Cartridge: `CARBON CORE: NITPICK EDITION` (`06_carbon_core_npk`)
+// 100% Pure-Nitpick (`--extra-picky=no-wildx`) 64 KiB 4-Bank MBC5 DMG Run-and-Gun Platformer.
+// Structurally proves & enforces all 8 CARBON CORE v1.0 -> v1.1 hardware & gameplay invariants!
+// Made with Gemini 4 Carbon
+
+mod:main;
+
+use "../../sdk/lib.npk".*;
+use "./sectors.npk".*;
+use "./audio.npk".*;
+use "./entities.npk".*;
+
+pub func:on_init = NIL(LcdOffToken->:lcd, CarbonGameState->:s) never fails {
+    drop romx_b1_upload_carbon_vram_lcdoff(lcd);
+    drop carbon_audio_init();
+    s.timer_ticks = 0u8;
+    drop reset_carbon_run(s);
+    drop oam_clear_all();
+    drop timer_configure(TacClock.Hz4096, 200u8);
+    drop ppu_arm_lyc_split(16u8);
+    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BG8000 | LCDCF_OBJON | LCDCF_BGON);
+    pass NIL;
+};
+
+pub func:on_update = NIL(CarbonGameState->:s) never fails {
+    drop romx_b3_step_carbon_gameplay(s);
+    pass NIL;
+};
+
+// `$0040` VBlank ISR (`<= 4,560` T-cycles verified by `NITGB-VERIFY-002`!):
+//   1. Flushes 160-byte Shadow OAM via HRAM `$FF80` DMA (`648` T)
+//   2. Pins `rSCX = 0` for scanlines `0..15` (stationary top HUD)
+//   3. Updates HP (`col 3`), 6-digit BCD Score (`col 9..14`), and Sector (`col 18`)!
+pub func:on_vblank = NIL(VBlankToken->:vbl, CarbonGameState->:s) never fails {
+    drop oam_flush_dma(vbl);
+    drop nitgb_hw_mmio_write(R_SCX, 0u8);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 3i64)))  =>! uint16, 16u8 +% s.hp);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 9i64)))  =>! uint16, 16u8 +% s.score.d5);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 10i64))) =>! uint16, 16u8 +% s.score.d4);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 11i64))) =>! uint16, 16u8 +% s.score.d3);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 12i64))) =>! uint16, 16u8 +% s.score.d2);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 13i64))) =>! uint16, 16u8 +% s.score.d1);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 14i64))) =>! uint16, 16u8 +% s.score.d0);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(0i64, 18i64))) =>! uint16, 17u8 +% (s.sector & 3u8));
+    pass NIL;
+};
+
+// `$0048` STAT LYC=16 ISR (`68 <= 80` T-cycles verified by `NITGB-VERIFY-003`!):
+//   Waits for Mode-0 HBlank, then latches `s.world_scx` into `rSCX` so rows `2..17` scroll smoothly!
+pub func:on_stat = NIL(CarbonGameState->:s) never fails {
+    drop nitgb_hw_wait_hblank();
+    drop nitgb_hw_mmio_write(R_SCX, s.world_scx);
+    pass NIL;
+};
+
+// `$0050` Timer ISR (`<= 256` T-cycles, `AF` preserved by `NITGB-VERIFY-001` — CARBON CORE Bug #1 fix!):
+pub func:on_timer = NIL(CarbonGameState->:s) never fails {
+    s.timer_ticks = s.timer_ticks +% 1u8;
+    pass NIL;
+};
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

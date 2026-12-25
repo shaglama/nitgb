@@ -1,0 +1,116 @@
+// isr_clobber.npk — `NITGB-VERIFY-001` Hardware ISR Register & `F`-Flag Preservation Verifier (Track F, WP-35)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Directly catches CARBON CORE v1.0 Bug #1 (`push hl / inc [hl] / pop hl / reti` mutating `Z, N, H` in `F`
+// without `push af / pop af`) and unbalanced or non-LIFO `push`/`pop` stacks!
+
+mod:isr_clobber;
+
+use "../core/span_fmt.npk".*;
+use "../core/json_report.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "./../codegen/sm83_mir.npk".*;
+
+pub struct:IsrClobberResult = {
+    bool:all_passed;
+    List<IsrAuditRow>:rows;
+    List<CompilerDiag>:diags;
+};
+
+pub func:audit_single_isr = IsrAuditRow(Sm83Fn:isr_fn, List<CompilerDiag>->:diags) never fails {
+    List<uint8>:push_lifo = raw list_init::<uint8>(8i64);
+    List<uint8>:pop_list  = raw list_init::<uint8>(8i64);
+    uint8:pushed_mask = 0u8;
+    uint8:body_clob   = 0u8;
+    int32:sp_delta    = 0i32;
+    bool:saw_reti     = false;
+
+    int64:i = 0i64;
+    while (i < isr_fn.items.count) decreases (isr_fn.items.count - i) {
+        if (isr_fn.items[i].kind == Sm83ItemKind.Insn) {
+            uint8:pu = isr_fn.items[i].push_pair_mask;
+            uint8:po = isr_fn.items[i].pop_pair_mask;
+            if (pu != 0u8) {
+                drop list_push(@push_lifo, pu);
+                pushed_mask = pushed_mask | pu;
+                sp_delta = sp_delta - 2i32;
+            } else {
+                if (po != 0u8) {
+                    drop list_push(@pop_list, po);
+                    sp_delta = sp_delta + 2i32;
+                } else {
+                    if (isr_fn.items[i].is_reti) {
+                        saw_reti = true;
+                    } else {
+                        body_clob = body_clob | isr_fn.items[i].clob_mask;
+                    }
+                }
+            }
+        }
+        i = i + 1i64;
+    }
+
+    // Verify exact LIFO mirror between `push_lifo` and `pop_list`!
+    bool:lifo_ok = (push_lifo.count == pop_list.count) && (sp_delta == 0i32) && saw_reti;
+    uint8:verified_saved = 0u8;
+    if (lifo_ok) {
+        int64:k = 0i64;
+        while (k < push_lifo.count) decreases (push_lifo.count - k) {
+            int64:rev = (push_lifo.count - 1i64) - k;
+            if (push_lifo[k] == pop_list[rev]) {
+                verified_saved = verified_saved | push_lifo[k];
+            } else {
+                lifo_ok = false;
+            }
+            k = k + 1i64;
+        }
+    }
+    if (!lifo_ok) {
+        verified_saved = 0u8;
+    }
+
+    IsrVerification:ver = raw verify_isr_contract(isr_fn.root, body_clob, verified_saved, 0i32, false);
+    bool:ok = ver.regs_safe && lifo_ok;
+
+    if (!ok) {
+        string:msg = string_concat(
+            "NITGB-VERIFY-001: ISR ",
+            string_concat(isr_fn.asm_fn_sym, string_concat(" at ", string_concat(isr_fn.vector_hex,
+            string_concat(" clobbers unsaved register/flag mask ", int_to_string(ver.unsaved_mask => int64)))))
+        );
+        if (!lifo_ok) {
+            msg = string_concat(msg, " (unbalanced or non-LIFO push/pop before reti)");
+        }
+        drop list_push(diags, raw make_diag(1001i32, true, isr_fn.npk_file, 1i32, 1i32, 0i32, msg));
+    }
+
+    pass IsrAuditRow{
+        root: isr_fn.root,
+        vector_addr_hex: string_concat(isr_fn.vector_hex, ""),
+        entry_symbol: string_concat(isr_fn.asm_fn_sym, ""),
+        clobbered_mask: body_clob => int32,
+        saved_mask: verified_saved => int32,
+        unsaved_mask: ver.unsaved_mask => int32,
+        stack_delta_bytes: sp_delta,
+        passed: ok
+    };
+};
+
+pub func:verify_all_isrs_clobber = IsrClobberResult(List<Sm83Fn>:isr_wrappers) never fails {
+    List<IsrAuditRow>:rows = raw list_init::<IsrAuditRow>(isr_wrappers.count + 1i64);
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+    bool:all_ok = true;
+
+    int64:i = 0i64;
+    while (i < isr_wrappers.count) decreases (isr_wrappers.count - i) {
+        IsrAuditRow:r = raw audit_single_isr(isr_wrappers[i], @diags);
+        if (!r.passed) { all_ok = false; }
+        drop list_push(@rows, move(r));
+        i = i + 1i64;
+    }
+
+    pass IsrClobberResult{
+        all_passed: all_ok,
+        rows: move(rows),
+        diags: move(diags)
+    };
+};

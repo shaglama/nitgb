@@ -1,0 +1,301 @@
+// phi_elim.npk — Critical-Edge-Safe Parallel-Copy SSA `Phi` Eliminator & Terminator Lowerer (Track E, WP-29)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Breaks swap cycles (`(a, b) = (b, a)`) via reserved per-root HRAM scratch `h_phi_tmp_r<0..4>`.
+
+mod:phi_elim;
+
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "../ir/ll_globals.npk".*;
+use "../ir/ll_reader.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "./sm83_mir.npk".*;
+
+struct:PhiCopy = {
+    string:dst_ssa;
+    int32:dst_bits;
+    LlOperand:src_val;
+    bool:done;
+};
+
+func:root_phi_tmp_sym = string(RootKind:rk) never fails {
+    pick (rk) {
+        (RootKind.MainRoot)      { pass "h_phi_tmp_r0"; },
+        (RootKind.VBlankRoot)    { pass "h_phi_tmp_r1"; },
+        (RootKind.StatRoot)      { pass "h_phi_tmp_r2"; },
+        (RootKind.TimerRoot)     { pass "h_phi_tmp_r3"; },
+        (RootKind.SerialJoyRoot) { pass "h_phi_tmp_r4"; }
+    }
+    pass "h_phi_tmp_r0";
+};
+
+func:find_target_block = int32(LlFn:f, string:bb_label) never fails {
+    int64:i = 0i64;
+    while (i < f.blocks.count) decreases (f.blocks.count - i) {
+        if (string_equals(f.blocks[i].label, bb_label)) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+func:collect_edge_phis = List<PhiCopy>(LlFn:f, string:from_bb, string:to_bb) never fails {
+    List<PhiCopy>:copies = raw list_init::<PhiCopy>(4i64);
+    int32:tidx = raw find_target_block(f, to_bb);
+    if (tidx < 0i32) { pass copies; }
+    int64:tb = tidx => int64;
+    int64:ii = 0i64;
+    while (ii < f.blocks[tb].instrs.count) decreases (f.blocks[tb].instrs.count - ii) {
+        if (f.blocks[tb].instrs[ii].op != LlOp.Phi) {
+            break;
+        }
+        int64:pi = 0i64;
+        while (pi < f.blocks[tb].instrs[ii].phi_in.count) decreases (f.blocks[tb].instrs[ii].phi_in.count - pi) {
+            if (string_equals(f.blocks[tb].instrs[ii].phi_in[pi].pred_bb, from_bb)) {
+                LlOperand:sv = raw copy_operand(f.blocks[tb].instrs[ii].phi_in[pi].val);
+                string:dnm = string_concat(f.blocks[tb].instrs[ii].dst, "");
+                bool:self_nop = (sv.kind == OpKind.Reg) && string_equals(sv.sym, dnm);
+                if (!self_nop) {
+                    drop list_push(@copies, PhiCopy{
+                        dst_ssa: move(dnm),
+                        dst_bits: f.blocks[tb].instrs[ii].dst_bits,
+                        src_val: move(sv),
+                        done: false
+                    });
+                }
+                break;
+            }
+            pi = pi + 1i64;
+        }
+        ii = ii + 1i64;
+    }
+    pass copies;
+};
+
+func:is_read_by_pending = bool(List<PhiCopy>->:copies, string:ssa_sym, int64:ignore_idx) never fails {
+    int64:i = 0i64;
+    while (i < copies.count) decreases (copies.count - i) {
+        if ((i != ignore_idx) && (!((<-copies)[i].done))) {
+            if (((<-copies)[i].src_val.kind == OpKind.Reg) && string_equals((<-copies)[i].src_val.sym, ssa_sym)) {
+                pass true;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:emit_single_copy = NIL(
+    List<Sm83Item>->:out,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    string:dst_ssa,
+    int32:dst_bits,
+    LlOperand:src_val,
+    int32:ln,
+    int32:cl
+) never fails {
+    if (dst_bits <= 8i32) {
+        drop mir_load_u8_to_a(out, ff, globals, src_val, ln, cl);
+        if (dst_bits == 1i32) {
+            drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        }
+        drop mir_store_a_to_slot(out, ff, dst_ssa, ln, cl);
+    } else {
+        drop mir_load_u16_to_hl(out, ff, globals, src_val, ln, cl);
+        drop mir_store_hl_to_slot(out, ff, dst_ssa, ln, cl);
+    }
+    pass NIL;
+};
+
+// Emits cycle-safe parallel copies for edge `(from_bb -> to_bb)`.
+pub func:emit_phi_edge_copies = NIL(
+    List<Sm83Item>->:out,
+    LlFn:f,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    string:from_bb,
+    string:to_bb,
+    int32:ln,
+    int32:cl
+) never fails {
+    List<PhiCopy>:copies = raw collect_edge_phis(f, from_bb, to_bb);
+    if (copies.count == 0i64) { pass NIL; }
+
+    string:tmp_hram = raw root_phi_tmp_sym(ff.root);
+    int64:rem = copies.count;
+    int64:guard = (copies.count * 3i64) + 2i64;
+
+    while ((rem > 0i64) && (guard > 0i64)) decreases guard {
+        guard = guard - 1i64;
+        // 1. Try to find any pending copy whose `dst_ssa` is NOT read by another pending copy
+        int64:ready = -1i64;
+        int64:i = 0i64;
+        while (i < copies.count) decreases (copies.count - i) {
+            if (!copies[i].done) {
+                if (!(raw is_read_by_pending(@copies, copies[i].dst_ssa, i))) {
+                    ready = i;
+                    break;
+                }
+            }
+            i = i + 1i64;
+        }
+
+        if (ready >= 0i64) {
+            LlOperand:sv = raw copy_operand(copies[ready].src_val);
+            drop emit_single_copy(out, ff, globals, copies[ready].dst_ssa, copies[ready].dst_bits, sv, ln, cl);
+            copies[ready].done = true;
+            rem = rem - 1i64;
+        } else {
+            // 2. Break a parallel-copy cycle by saving the old value of `copies[cyc].dst_ssa`
+            //    into the root's dedicated HRAM scratch slot `h_phi_tmp_r<root>`, executing
+            //    `copies[cyc]` immediately, and redirecting remaining readers of `saved_sym`
+            //    to consume `h_phi_tmp_r<root>` once their own destinations become free.
+            int64:cyc = 0i64;
+            while (cyc < copies.count) decreases (copies.count - cyc) {
+                if (!copies[cyc].done) { break; }
+                cyc = cyc + 1i64;
+            }
+            if (cyc < copies.count) {
+                LlOperand:old_op = LlOperand{
+                    kind: OpKind.Reg,
+                    imm: 0i32,
+                    sym: string_concat(copies[cyc].dst_ssa, ""),
+                    bit_width: copies[cyc].dst_bits,
+                    out_of_i16_range: false
+                };
+                if (copies[cyc].dst_bits <= 8i32) {
+                    drop mir_load_u8_to_a(out, ff, globals, old_op, ln, cl);
+                    drop mir_emit_insn(out, string_concat("ldh [", string_concat(tmp_hram, "], a")), 2i32, 12i32, 0u8, ln, cl);
+                } else {
+                    drop mir_load_u16_to_hl(out, ff, globals, old_op, ln, cl);
+                    drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, string_concat("ldh [", string_concat(tmp_hram, "], a")), 2i32, 12i32, 0u8, ln, cl);
+                    drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                    drop mir_emit_insn(out, string_concat("ldh [", string_concat(tmp_hram, " + 1], a")), 2i32, 12i32, 0u8, ln, cl);
+                }
+                LlOperand:csv = raw copy_operand(copies[cyc].src_val);
+                drop emit_single_copy(out, ff, globals, copies[cyc].dst_ssa, copies[cyc].dst_bits, csv, ln, cl);
+                string:saved_sym = string_concat(copies[cyc].dst_ssa, "");
+                int32:saved_bits = copies[cyc].dst_bits;
+                copies[cyc].done = true;
+                rem = rem - 1i64;
+
+                // Mark pending copies reading `saved_sym` with `"__PHI_TMP__"`
+                int64:rj = 0i64;
+                while (rj < copies.count) decreases (copies.count - rj) {
+                    if ((!copies[rj].done) && (copies[rj].src_val.kind == OpKind.Reg) && string_equals(copies[rj].src_val.sym, saved_sym)) {
+                        copies[rj].src_val.sym = "__PHI_TMP__";
+                        copies[rj].src_val.bit_width = saved_bits;
+                    }
+                    rj = rj + 1i64;
+                }
+            }
+        }
+
+        // Materialize any ready `"__PHI_TMP__"` reader from `tmp_hram` before breaking another cycle
+        int64:ti = 0i64;
+        while (ti < copies.count) decreases (copies.count - ti) {
+            if ((!copies[ti].done) && (copies[ti].src_val.kind == OpKind.Reg) && string_equals(copies[ti].src_val.sym, "__PHI_TMP__")) {
+                if (!(raw is_read_by_pending(@copies, copies[ti].dst_ssa, ti))) {
+                    if (copies[ti].dst_bits <= 8i32) {
+                        drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(tmp_hram, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+                        drop mir_store_a_to_slot(out, ff, copies[ti].dst_ssa, ln, cl);
+                    } else {
+                        drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(tmp_hram, "]")), 2i32, 12i32, CLOB_A, ln, cl);
+                        drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
+                        drop mir_emit_insn(out, string_concat("ldh a, [", string_concat(tmp_hram, " + 1]")), 2i32, 12i32, CLOB_A, ln, cl);
+                        drop mir_emit_insn(out, "ld h, a", 1i32, 4i32, CLOB_H, ln, cl);
+                        drop mir_store_hl_to_slot(out, ff, copies[ti].dst_ssa, ln, cl);
+                    }
+                    copies[ti].done = true;
+                    rem = rem - 1i64;
+                }
+            }
+            ti = ti + 1i64;
+        }
+    }
+    pass NIL;
+};
+
+pub func:isel_branch_or_switch = bool(
+    List<Sm83Item>->:out,
+    LlFn:f,
+    FnFrame:ff,
+    List<LlGlobal>:globals,
+    string:cur_bb,
+    LlInstr:ins,
+    int32->:uid_counter
+) never fails {
+    int32:ln = ins.dbg_line;
+    int32:cl = ins.dbg_col;
+
+    if (ins.op == LlOp.Phi) {
+        // Handled on incoming CFG edges
+        pass true;
+    }
+
+    if (ins.op == LlOp.Br) {
+        drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, ins.callee, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(ins.callee), ln, cl);
+        pass true;
+    }
+
+    if (ins.op == LlOp.CondBr) {
+        List<PhiCopy>:t_phis = raw collect_edge_phis(f, cur_bb, ins.callee);
+        drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+        drop mir_emit_insn(out, "and $01", 2i32, 8i32, CLOB_A | CLOB_F, ln, cl);
+        if (t_phis.count == 0i64) {
+            drop mir_emit_jr(out, Sm83Cond.NZ, raw mangle_bb_label(ins.callee), ln, cl);
+            drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, ins.false_bb, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(ins.false_bb), ln, cl);
+        } else {
+            // Critical-edge trampoline for `true` arm
+            int32:lbl_seq = <-uid_counter;
+            <-uid_counter = lbl_seq + 1i32;
+            string:l_tedge = string_concat(".l_pedge_", int_to_string(lbl_seq => int64));
+            drop mir_emit_jr(out, Sm83Cond.NZ, l_tedge, ln, cl);
+            drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, ins.false_bb, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(ins.false_bb), ln, cl);
+            drop mir_emit_label(out, l_tedge, false, ln, cl);
+            drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, ins.callee, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(ins.callee), ln, cl);
+        }
+        pass true;
+    }
+
+    if (ins.op == LlOp.Switch) {
+        int64:ai = 0i64;
+        while (ai < ins.sw_arms.count) decreases (ins.sw_arms.count - ai) {
+            int32:uid2 = <-uid_counter;
+            <-uid_counter = uid2 + 1i32;
+            string:l_next = string_concat(".l_swnxt_", int_to_string(uid2 => int64));
+            int32:cval = ins.sw_arms[ai].case_val;
+            string:atgt = string_concat(ins.sw_arms[ai].target_bb, "");
+            if (ins.a.bit_width <= 8i32) {
+                drop mir_load_u8_to_a(out, ff, globals, ins.a, ln, cl);
+                drop mir_emit_insn(out, string_concat("cp ", raw hex_u8(cval)), 2i32, 8i32, CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NZ, l_next, ln, cl);
+            } else {
+                drop mir_load_u16_to_hl(out, ff, globals, ins.a, ln, cl);
+                drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, string_concat("cp ", raw hex_u8(cval & 255i32)), 2i32, 8i32, CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NZ, l_next, ln, cl);
+                drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
+                drop mir_emit_insn(out, string_concat("cp ", raw hex_u8((cval >> 8i32) & 255i32)), 2i32, 8i32, CLOB_F, ln, cl);
+                drop mir_emit_jr(out, Sm83Cond.NZ, l_next, ln, cl);
+            }
+            drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, atgt, ln, cl);
+            drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(atgt), ln, cl);
+            drop mir_emit_label(out, l_next, false, ln, cl);
+            ai = ai + 1i64;
+        }
+        drop emit_phi_edge_copies(out, f, ff, globals, cur_bb, ins.false_bb, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.Always, raw mangle_bb_label(ins.false_bb), ln, cl);
+        pass true;
+    }
+
+    pass false;
+};

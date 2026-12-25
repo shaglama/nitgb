@@ -1,0 +1,374 @@
+// test_verify_hw.npk — Unit Suite for `NITGB-VERIFY-001`..`007`, Multiplicative/Strict ISR WCET, Preemption Disjointness & `--sym` Audit (WP-40)
+
+mod:test_verify_hw;
+
+use "../../src/core/manifest.npk".*;
+use "../../src/core/span_fmt.npk".*;
+use "../../src/core/json_report.npk".*;
+use "../../src/contracts/sm83_ir.npk".*;
+use "../../src/abi/frame_alloc.npk".*;
+use "../../src/codegen/sm83_mir.npk".*;
+use "../../src/codegen/asm_emitter.npk".{EmittedProgram};
+use "../../src/verify/isr_clobber.npk".*;
+use "../../src/verify/wcet_cfg.npk".*;
+use "../../src/verify/rom0_guard.npk".*;
+use "../../src/verify/sym_audit.npk".*;
+use "../../src/verify/hw_verifier.npk".*;
+
+func:main = int32(cstring[]:_~argv) {
+    // 1. NITGB-VERIFY-001: CARBON CORE v1.0 Bug #1 (`push hl / inc [hl] / pop hl / reti` clobbers `CLOB_F` without `push af`)
+    List<Sm83Item>:bug1_items = raw list_init::<Sm83Item>(8i64);
+    drop mir_emit_label(@bug1_items, "f_bad_timer_isr", true, 1i32, 1i32);
+    drop mir_emit_push(@bug1_items, "hl", PAIR_HL, 1i32, 1i32);
+    drop mir_emit_insn(@bug1_items, "ld hl, v_ticks", 3i32, 12i32, PAIR_HL, 1i32, 1i32);
+    drop mir_emit_insn(@bug1_items, "inc [hl]", 1i32, 12i32, CLOB_F, 1i32, 1i32);
+    drop mir_emit_pop(@bug1_items, "hl", PAIR_HL, 1i32, 1i32);
+    drop mir_emit_ret(@bug1_items, true, 1i32, 1i32);
+
+    Sm83Fn:bug1_fn = Sm83Fn{
+        llvm_name: "@bad_timer",
+        asm_fn_sym: "f_bad_timer_isr",
+        section_name: "ROM0_Isr_Timer",
+        section_kind: "ROM0",
+        bank: 0i32,
+        root: RootKind.TimerRoot,
+        is_isr_wrapper: true,
+        vector_hex: "$0050",
+        npk_file: "timer.npk",
+        items: move(bug1_items)
+    };
+    List<Sm83Fn>:isrs1 = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@isrs1, move(bug1_fn));
+    IsrClobberResult:r1 = raw verify_all_isrs_clobber(isrs1);
+    if (r1.all_passed || (r1.rows[0i64].unsaved_mask != (CLOB_F => int32)) || (r1.diags[0i64].code != 1001i32)) {
+        exit 10i32;
+    }
+
+    // 2. NITGB-VERIFY-001 PASS case: adding `push af` + `pop af` in LIFO order passes
+    List<Sm83Item>:ok1_items = raw list_init::<Sm83Item>(8i64);
+    drop mir_emit_label(@ok1_items, "f_good_timer_isr", true, 1i32, 1i32);
+    drop mir_emit_push(@ok1_items, "af", PAIR_AF, 1i32, 1i32);
+    drop mir_emit_push(@ok1_items, "hl", PAIR_HL, 1i32, 1i32);
+    drop mir_emit_insn(@ok1_items, "ld hl, v_ticks", 3i32, 12i32, PAIR_HL, 1i32, 1i32);
+    drop mir_emit_insn(@ok1_items, "inc [hl]", 1i32, 12i32, CLOB_F, 1i32, 1i32);
+    drop mir_emit_pop(@ok1_items, "hl", PAIR_HL, 1i32, 1i32);
+    drop mir_emit_pop(@ok1_items, "af", PAIR_AF, 1i32, 1i32);
+    drop mir_emit_ret(@ok1_items, true, 1i32, 1i32);
+
+    Sm83Fn:ok1_fn = Sm83Fn{
+        llvm_name: "@good_timer",
+        asm_fn_sym: "f_good_timer_isr",
+        section_name: "ROM0_Isr_Timer",
+        section_kind: "ROM0",
+        bank: 0i32,
+        root: RootKind.TimerRoot,
+        is_isr_wrapper: true,
+        vector_hex: "$0050",
+        npk_file: "timer.npk",
+        items: move(ok1_items)
+    };
+    List<Sm83Fn>:isrs2 = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@isrs2, move(ok1_fn));
+    IsrClobberResult:r2 = raw verify_all_isrs_clobber(isrs2);
+    if ((!r2.all_passed) || (r2.rows[0i64].unsaved_mask != 0i32)) {
+        exit 11i32;
+    }
+
+    // 3. NITGB-VERIFY-003: StatRoot > 80 T-cycles rejected under strict_wcet
+    List<Sm83Item>:slow_stat = raw list_init::<Sm83Item>(16i64);
+    drop mir_emit_push(@slow_stat, "af", PAIR_AF, 1i32, 1i32);
+    int32:si = 0i32;
+    while (si < 6i32) decreases (6i32 - si) {
+        drop mir_emit_insn(@slow_stat, "ldh [$FF40], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+        si = si + 1i32;
+    }
+    drop mir_emit_pop(@slow_stat, "af", PAIR_AF, 1i32, 1i32);
+    drop mir_emit_ret(@slow_stat, true, 1i32, 1i32);
+    Sm83Fn:stat_fn = Sm83Fn{
+        llvm_name: "@slow_stat",
+        asm_fn_sym: "f_slow_stat",
+        section_name: "ROM0_Isr_Stat",
+        section_kind: "ROM0",
+        bank: 0i32,
+        root: RootKind.StatRoot,
+        is_isr_wrapper: true,
+        vector_hex: "$0048",
+        npk_file: "stat.npk",
+        items: move(slow_stat)
+    };
+    List<Sm83Fn>:empty_fns = raw list_init::<Sm83Fn>(1i64);
+    List<Sm83Fn>:stat_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@stat_list, move(stat_fn));
+    WcetVerifyResult:wres = raw verify_all_wcet(empty_fns, stat_list, true);
+    if (wres.all_passed || (wres.diags[0i64].code != 1003i32)) {
+        exit 12i32;
+    }
+
+    // 4. NITGB-VERIFY-005 & NITGB-VERIFY-006 + nitsm83/RGBDS symbol shield (using synthetic $12, $34 header bytes)
+    CartManifest:cm = raw default_cart_manifest();
+    cm.tiny_32k = false;
+    cm.rom_banks = 4i32;
+    FramePlan:fp = FramePlan{
+        game_state_bytes: 64i32,
+        total_hram_bytes: 20i32,
+        total_wram_frame_bytes: 256i32,
+        fits_hram: true,
+        fits_wram: true,
+        hram_sections_asm: "",
+        wram_sections_asm: "",
+        fn_frames: raw list_init::<FnFrame>(4i64),
+        root_rows: raw list_init::<RootFrameRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+
+    // Direct cross-bank call from bank 1 -> bank 2 without `f_nitgb_bcall` must fire code `1006`
+    List<Sm83Item>:b1_items = raw list_init::<Sm83Item>(4i64);
+    drop mir_emit_call(@b1_items, "f_sector2_fn", 0u8, false, 10i32, 3i32);
+    Sm83Fn:fn_b1 = Sm83Fn{
+        llvm_name: "@b1", asm_fn_sym: "f_sector1_fn", section_name: "C1", section_kind: "ROMX, BANK[1]",
+        bank: 1i32, root: RootKind.MainRoot, is_isr_wrapper: false, vector_hex: "", npk_file: "m.npk", items: move(b1_items)
+    };
+    Sm83Fn:fn_b2 = Sm83Fn{
+        llvm_name: "@b2", asm_fn_sym: "f_sector2_fn", section_name: "C2", section_kind: "ROMX, BANK[2]",
+        bank: 2i32, root: RootKind.MainRoot, is_isr_wrapper: false, vector_hex: "", npk_file: "m.npk", items: raw list_init::<Sm83Item>(1i64)
+    };
+    List<Sm83Fn>:bfns = raw list_init::<Sm83Fn>(3i64);
+    drop list_push(@bfns, move(fn_b1));
+    drop list_push(@bfns, move(fn_b2));
+    string:bad_asm = "SECTION \"Cart_Header\", ROM0[$0100]\n    nop\n    jp f_nitgb_boot\n    db $12, $34\n    ds 48, $00\n";
+    List<CompilerDiag>:rg_diags = raw verify_rom0_logo_and_banking(bad_asm, cm, fp, bfns, "m.npk");
+    if (rg_diags.count < 2i64) { exit 13i32; }
+
+    // Reserved-word label `hl:` & string-in-`db` must be rejected by `sym_audit`
+    List<CompilerDiag>:sa_diags = raw audit_emitted_asm_syntax("hl:\n    db \"BAD\"\n", "m.npk");
+    if (sa_diags.count != 2i64) { exit 14i32; }
+
+    // 5. Computed `verify_frame_preemption_disjoint` check & `NITGB-VERIFY-007` (`1007`, distinct from `1004`!)
+    List<SlotBinding>:sl_main = raw list_init::<SlotBinding>(2i64);
+    drop list_push(@sl_main, SlotBinding{ ssa_name: "%a", asm_sym: "v_f_main_La", byte_size: 1i32, in_hram: false, is_alloca_buf: false, is_folded_state: false });
+    List<SlotBinding>:sl_vbl_ok = raw list_init::<SlotBinding>(2i64);
+    drop list_push(@sl_vbl_ok, SlotBinding{ ssa_name: "%b", asm_sym: "v_f_vbl_Lb", byte_size: 1i32, in_hram: false, is_alloca_buf: false, is_folded_state: false });
+    drop list_push(@(fp.fn_frames), FnFrame{ llvm_name: "@m", asm_fn_sym: "f_main", root: RootKind.MainRoot, dag_depth: 0i32, hram_bytes: 0i32, wram_bytes: 1i32, slots: move(sl_main) });
+    drop list_push(@(fp.fn_frames), FnFrame{ llvm_name: "@v", asm_fn_sym: "f_vbl", root: RootKind.VBlankRoot, dag_depth: 0i32, hram_bytes: 0i32, wram_bytes: 1i32, slots: move(sl_vbl_ok) });
+    if (!(raw verify_frame_preemption_disjoint(fp))) { exit 15i32; }
+
+    // Inject cross-root slot collision (`VBlankRoot` sharing `"v_f_main_La"` with `MainRoot`) -> MUST return `false` and emit code `1007`!
+    List<SlotBinding>:sl_vbl_bad = raw list_init::<SlotBinding>(2i64);
+    drop list_push(@sl_vbl_bad, SlotBinding{ ssa_name: "%c", asm_sym: "v_f_main_La", byte_size: 1i32, in_hram: false, is_alloca_buf: false, is_folded_state: false });
+    drop list_push(@(fp.fn_frames), FnFrame{ llvm_name: "@v2", asm_fn_sym: "f_vbl2", root: RootKind.VBlankRoot, dag_depth: 1i32, hram_bytes: 0i32, wram_bytes: 1i32, slots: move(sl_vbl_bad) });
+    if (raw verify_frame_preemption_disjoint(fp)) { exit 16i32; }
+
+    string:valid_min_asm = "SECTION \"Vec_Rst0\", ROM0[$0000]\n    ret\n    ds 7, $00\nSECTION \"Cart_Header\", ROM0[$0100]\n    nop\n    jp f_nitgb_boot\n    ds 48, $00\nf_nitgb_boot::\n    di\n    ld hl, $C000\n    ld hl, $FF8A\n    ld sp, v_stack_top\nLOAD \"HRAM_OamDma\", HRAM[$FF80]\nh_oam_dma::\n    ASSERT (h_oam_dma_end - h_oam_dma) <= 10\nENDL\n";
+    EmittedProgram:ep_min = EmittedProgram{
+        asm_text: string_concat(valid_min_asm, ""),
+        sm83_fns: raw list_init::<Sm83Fn>(1i64),
+        isr_wrappers: raw list_init::<Sm83Fn>(1i64),
+        source_map: raw list_init::<SourceMapRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    HwVerifyReport:hv_overlap = raw run_hw_verifier(
+        ep_min,
+        cm,
+        fp,
+        raw list_init::<CompilerDiag>(1i64),
+        "m.npk",
+        "m.asm"
+    );
+    if (hv_overlap.ok) { exit 19i32; }
+    bool:saw_1007 = false;
+    int64:hi = 0i64;
+    while (hi < hv_overlap.diags.count) decreases (hv_overlap.diags.count - hi) {
+        if (hv_overlap.diags[hi].code == 1007i32) { saw_1007 = true; }
+        hi = hi + 1i64;
+    }
+    if (!saw_1007) { exit 20i32; }
+
+    // 6. Post-link `--sym` (`BANK:ADDR NAME`) cross-bank direct-call & R4-`A6` `k_*` banked-constant audit (`NITGB-VERIFY-006`)
+    string:sym_txt = "00:0200 f_nitgb_bcall\n00:0500 k_rom0_lut\n01:4000 f_sector1_fn\n02:4010 f_sector2_fn\n02:4100 k_sector2_lut\n";
+    string:bad_xbank_asm = "SECTION \"C1\", ROMX, BANK[1]\nf_sector1_fn::\n    call f_sector2_fn\n    ret\n";
+    List<CompilerDiag>:sym_bad = raw audit_postlink_sym_cross_bank_calls(bad_xbank_asm, sym_txt, false, "m.npk");
+    if ((sym_bad.count != 1i64) || (sym_bad[0i64].code != 1006i32)) { exit 17i32; }
+
+    string:good_xbank_asm = "SECTION \"C1\", ROMX, BANK[1]\nf_sector1_fn::\n    ld hl, k_rom0_lut\n    ld b, $02\n    ld hl, f_sector2_fn\n    call f_nitgb_bcall\n    ret\nSECTION \"C2\", ROMX, BANK[2]\nf_sector2_fn::\n    ld hl, k_sector2_lut\n    ld a, [hl]\n    ret\n";
+    List<CompilerDiag>:sym_good = raw audit_postlink_sym_cross_bank_calls(good_xbank_asm, sym_txt, false, "m.npk");
+    if (sym_good.count != 0i64) { exit 18i32; }
+
+    // R4-A6: Cross-bank `k_*` constant read from `ROMX, BANK[1]` or `ROM0` into `BANK[2]` MUST fire `1006`!
+    string:bad_k_from_b1 = "SECTION \"C1\", ROMX, BANK[1]\nf_sector1_fn::\n    ld hl, k_sector2_lut\n    ld a, [hl]\n    ret\n";
+    List<CompilerDiag>:sym_k_b1 = raw audit_postlink_sym_cross_bank_calls(bad_k_from_b1, sym_txt, false, "m.npk");
+    if ((sym_k_b1.count != 1i64) || (sym_k_b1[0i64].code != 1006i32)) { exit 25i32; }
+
+    string:bad_k_from_rom0 = "SECTION \"Code_f_main\", ROM0\nf_main::\n    ld a, [k_sector2_lut + 1]\n    ret\n";
+    List<CompilerDiag>:sym_k_r0 = raw audit_postlink_sym_cross_bank_calls(bad_k_from_rom0, sym_txt, false, "m.npk");
+    if ((sym_k_r0.count != 1i64) || (sym_k_r0[0i64].code != 1006i32)) { exit 26i32; }
+
+    // 7. `B2` & R4-`A8`: 16-bit `.l_m16l_` charges 16x (not 1x or 8x), nested loops multiply (`16 * 8 = 128x`),
+    //    and general user loops ANYWHERE inside `strict_wcet` ISRs (including before or spanning `.l_whb_*` in `StatRoot`)
+    //    are REJECTED (`1002` for VBlank, `1003` for Timer/STAT)!
+    List<Sm83Item>:m16_vbl_items = raw list_init::<Sm83Item>(16i64);
+    drop mir_emit_label(@m16_vbl_items, "f_m16_vbl", true, 1i32, 1i32);
+    drop mir_emit_label(@m16_vbl_items, ".l_m16l_0", false, 1i32, 1i32);
+    drop mir_emit_label(@m16_vbl_items, ".l_mull_1", false, 1i32, 1i32);
+    drop mir_emit_insn(@m16_vbl_items, "add hl, de", 1i32, 8i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@m16_vbl_items, Sm83Cond.NZ, ".l_mull_1", 1i32, 1i32);
+    drop mir_emit_jr(@m16_vbl_items, Sm83Cond.NZ, ".l_m16l_0", 1i32, 1i32);
+    drop mir_emit_ret(@m16_vbl_items, true, 1i32, 1i32);
+    Sm83Fn:m16_vbl_fn = Sm83Fn{
+        llvm_name: "@m16_vbl", asm_fn_sym: "f_m16_vbl", section_name: "ROM0_Isr_Vbl", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.VBlankRoot, is_isr_wrapper: true, vector_hex: "$0040", npk_file: "v.npk", items: move(m16_vbl_items)
+    };
+    List<Sm83Fn>:m16_vbl_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@m16_vbl_list, move(m16_vbl_fn));
+    WcetVerifyResult:w_nested = raw verify_all_wcet(empty_fns, m16_vbl_list, true);
+    if ((!w_nested.all_passed) || (w_nested.rows[0i64].wcet_tcycles < 2700i32)) {
+        exit 21i32;
+    }
+
+    // General user loop `.l_user_spin` in `VBlankRoot` under `strict_wcet = true` MUST fail with `1002`!
+    List<Sm83Item>:uloop_items = raw list_init::<Sm83Item>(8i64);
+    drop mir_emit_label(@uloop_items, "f_uloop_vbl", true, 1i32, 1i32);
+    drop mir_emit_label(@uloop_items, ".l_user_spin", false, 1i32, 1i32);
+    drop mir_emit_insn(@uloop_items, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@uloop_items, Sm83Cond.NZ, ".l_user_spin", 1i32, 1i32);
+    drop mir_emit_ret(@uloop_items, true, 1i32, 1i32);
+    Sm83Fn:uloop_fn = Sm83Fn{
+        llvm_name: "@uloop_vbl", asm_fn_sym: "f_uloop_vbl", section_name: "ROM0_Isr_Vbl", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.VBlankRoot, is_isr_wrapper: true, vector_hex: "$0040", npk_file: "v.npk", items: move(uloop_items)
+    };
+    List<Sm83Fn>:uloop_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@uloop_list, move(uloop_fn));
+    WcetVerifyResult:w_uloop = raw verify_all_wcet(empty_fns, uloop_list, true);
+    if (w_uloop.all_passed || (w_uloop.diags.count == 0i64) || (w_uloop.diags[0i64].code != 1002i32)) {
+        exit 22i32;
+    }
+
+    // R4-A8 Case 1: `StatRoot` with a user loop `.l_pre_spin` BEFORE `.l_whb_0` MUST fail with `1003`!
+    List<Sm83Item>:stat_pre_items = raw list_init::<Sm83Item>(12i64);
+    drop mir_emit_label(@stat_pre_items, "f_stat_pre", true, 1i32, 1i32);
+    drop mir_emit_label(@stat_pre_items, ".l_pre_spin", false, 1i32, 1i32);
+    drop mir_emit_insn(@stat_pre_items, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@stat_pre_items, Sm83Cond.NZ, ".l_pre_spin", 1i32, 1i32);
+    drop mir_emit_label(@stat_pre_items, ".l_whb_0", false, 1i32, 1i32);
+    drop mir_emit_insn(@stat_pre_items, "ldh a, [$FF41]", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_insn(@stat_pre_items, "and $03", 2i32, 8i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@stat_pre_items, Sm83Cond.NZ, ".l_whb_0", 1i32, 1i32);
+    drop mir_emit_insn(@stat_pre_items, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_ret(@stat_pre_items, true, 1i32, 1i32);
+    Sm83Fn:stat_pre_fn = Sm83Fn{
+        llvm_name: "@stat_pre", asm_fn_sym: "f_stat_pre", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(stat_pre_items)
+    };
+    List<Sm83Fn>:stat_pre_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@stat_pre_list, move(stat_pre_fn));
+    WcetVerifyResult:w_stat_pre = raw verify_all_wcet(empty_fns, stat_pre_list, true);
+    if (w_stat_pre.all_passed || (w_stat_pre.diags.count == 0i64) || (w_stat_pre.diags[0i64].code != 1003i32)) {
+        exit 27i32;
+    }
+
+    // R4-A8 Case 2: `StatRoot` with a user loop `.l_span_spin` SPANNING across `.l_whb_0` MUST fail with `1003`!
+    List<Sm83Item>:stat_span_items = raw list_init::<Sm83Item>(12i64);
+    drop mir_emit_label(@stat_span_items, "f_stat_span", true, 1i32, 1i32);
+    drop mir_emit_label(@stat_span_items, ".l_span_spin", false, 1i32, 1i32);
+    drop mir_emit_label(@stat_span_items, ".l_whb_0", false, 1i32, 1i32);
+    drop mir_emit_insn(@stat_span_items, "ldh a, [$FF41]", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_insn(@stat_span_items, "and $03", 2i32, 8i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@stat_span_items, Sm83Cond.NZ, ".l_whb_0", 1i32, 1i32);
+    drop mir_emit_insn(@stat_span_items, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@stat_span_items, Sm83Cond.NZ, ".l_span_spin", 1i32, 1i32);
+    drop mir_emit_ret(@stat_span_items, true, 1i32, 1i32);
+    Sm83Fn:stat_span_fn = Sm83Fn{
+        llvm_name: "@stat_span", asm_fn_sym: "f_stat_span", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(stat_span_items)
+    };
+    List<Sm83Fn>:stat_span_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@stat_span_list, move(stat_span_fn));
+    WcetVerifyResult:w_stat_span = raw verify_all_wcet(empty_fns, stat_span_list, true);
+    if (w_stat_span.all_passed || (w_stat_span.diags.count == 0i64) || (w_stat_span.diags[0i64].code != 1003i32)) {
+        exit 28i32;
+    }
+
+    // 8. `C3`: HRAM/WRAM overflow MUST report `1007` alone (zero duplicate `1004` diagnostics!)
+    FramePlan:fp_ovf = FramePlan{
+        game_state_bytes: 64i32,
+        total_hram_bytes: 120i32,
+        total_wram_frame_bytes: 256i32,
+        fits_hram: false,
+        fits_wram: true,
+        hram_sections_asm: "",
+        wram_sections_asm: "",
+        fn_frames: raw list_init::<FnFrame>(1i64),
+        root_rows: raw list_init::<RootFrameRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    EmittedProgram:ep_ovf = EmittedProgram{
+        asm_text: move(valid_min_asm),
+        sm83_fns: raw list_init::<Sm83Fn>(1i64),
+        isr_wrappers: raw list_init::<Sm83Fn>(1i64),
+        source_map: raw list_init::<SourceMapRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    HwVerifyReport:hv_ovf = raw run_hw_verifier(
+        ep_ovf,
+        cm,
+        fp_ovf,
+        raw list_init::<CompilerDiag>(1i64),
+        "m.npk",
+        "m.asm"
+    );
+    if (hv_ovf.ok) { exit 23i32; }
+    int32:cnt_1007 = 0i32;
+    int32:cnt_1004 = 0i32;
+    int64:oi = 0i64;
+    while (oi < hv_ovf.diags.count) decreases (hv_ovf.diags.count - oi) {
+        if (hv_ovf.diags[oi].code == 1007i32) { cnt_1007 = cnt_1007 + 1i32; }
+        if (hv_ovf.diags[oi].code == 1004i32) { cnt_1004 = cnt_1004 + 1i32; }
+        oi = oi + 1i64;
+    }
+    if ((cnt_1007 != 1i32) || (cnt_1004 != 0i32)) {
+        exit 24i32;
+    }
+
+    // R5-A3: `StatRoot` with two `.l_whb_*` waits and >80 T straight-line work between them MUST fail `1003`!
+    List<Sm83Item>:stat_mid_items = raw list_init::<Sm83Item>(20i64);
+    drop mir_emit_label(@stat_mid_items, "f_stat_mid", true, 1i32, 1i32);
+    drop mir_emit_label(@stat_mid_items, ".l_whb_0", false, 1i32, 1i32);
+    drop mir_emit_jr(@stat_mid_items, Sm83Cond.NZ, ".l_whb_0", 1i32, 1i32);
+    drop mir_emit_insn(@stat_mid_items, "ld a, $01", 2i32, 48i32, 0u8, 1i32, 1i32);
+    drop mir_emit_insn(@stat_mid_items, "ld a, $02", 2i32, 48i32, 0u8, 1i32, 1i32);
+    drop mir_emit_label(@stat_mid_items, ".l_whb_1", false, 1i32, 1i32);
+    drop mir_emit_jr(@stat_mid_items, Sm83Cond.NZ, ".l_whb_1", 1i32, 1i32);
+    drop mir_emit_ret(@stat_mid_items, true, 1i32, 1i32);
+    Sm83Fn:stat_mid_fn = Sm83Fn{
+        llvm_name: "@stat_mid", asm_fn_sym: "f_stat_mid", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "v.npk", items: move(stat_mid_items)
+    };
+    List<Sm83Fn>:stat_mid_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@stat_mid_list, move(stat_mid_fn));
+    WcetVerifyResult:w_stat_mid = raw verify_all_wcet(empty_fns, stat_mid_list, true);
+    if (w_stat_mid.all_passed || (w_stat_mid.diags.count == 0i64) || (w_stat_mid.diags[0i64].code != 1003i32)) {
+        exit 27i32;
+    }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

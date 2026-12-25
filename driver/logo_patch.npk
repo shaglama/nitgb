@@ -1,0 +1,149 @@
+// logo_patch.npk — Zero-Logo ROM Verifier, External `--boot-logo-file` Patcher & `RomChecksumsV1` Hasher (Track H, WP-43)
+// Zero-logo ROM header invariant & opt-in external logo patcher:
+//   - Ships ZERO Nintendo boot-logo bytes in `nitgb` (`$0104..$0133` defaults to 48 `$00` bytes).
+//   - Optional `--boot-logo-file <path>` reads 48 user-supplied bytes from an external file, patches
+//     `$0104..$0133`, and recomputes `$014D` (header checksum) and `$014E..$014F` (big-endian global checksum).
+
+mod:logo_patch;
+
+use "../lib/nhash.npk".*;
+use "../src/core/json_report.npk".*;
+
+pub struct:RomAuditInfo = {
+    bool:valid;
+    int32:size_bytes;
+    bool:logo_zeroed_48b;
+    int32:header_checksum;
+    int32:global_checksum;
+    string:sha256;
+    string:json_report;
+};
+
+pub func:compute_dmg_header_checksum = uint8(fixed uint8[]:rom) never fails {
+    if (rom.len < 334i64) { pass 0u8; }
+    int32:x = 0i32;
+    int64:i = 308i64; // $0134..$014C inclusive
+    while (i <= 332i64) decreases (333i64 - i) {
+        x = (x - (rom[i] => int32) - 1i32) & 255i32;
+        i = i + 1i64;
+    }
+    pass (x =>! uint8);
+};
+
+pub func:compute_dmg_global_checksum = int32(fixed uint8[]:rom) never fails {
+    int32:sum = 0i32;
+    int64:i = 0i64;
+    while (i < rom.len) decreases (rom.len - i) {
+        if ((i != 334i64) && (i != 335i64)) { // Skip $014E..$014F
+            sum = (sum + (rom[i] => int32)) & 65535i32;
+        }
+        i = i + 1i64;
+    }
+    pass sum;
+};
+
+pub func:audit_rom_binary = RomAuditInfo(
+    string:rom_path,
+    int32:rom_banks,
+    int32:cart_type_byte,
+    string:assembler_tag
+) never fails {
+    Result<cstring>:cp = to_cstring(rom_path);
+    if (cp.is_error) {
+        pass RomAuditInfo{ valid: false, size_bytes: 0i32, logo_zeroed_48b: false, header_checksum: 0i32, global_checksum: 0i32, sha256: "", json_report: "" };
+    }
+    Result<string>:rd = read_file(cp.value);
+    if (rd.is_error) {
+        pass RomAuditInfo{ valid: false, size_bytes: 0i32, logo_zeroed_48b: false, header_checksum: 0i32, global_checksum: 0i32, sha256: "", json_report: "" };
+    }
+    string:data = string_concat(rd.value, "");
+    fixed uint8[]:b = string_bytes(data);
+    if (b.len < 336i64) {
+        pass RomAuditInfo{ valid: false, size_bytes: b.len =>! int32, logo_zeroed_48b: false, header_checksum: 0i32, global_checksum: 0i32, sha256: "", json_report: "" };
+    }
+
+    bool:all_zero = true;
+    int64:k = 260i64; // $0104..$0133 (48 bytes: 260..307)
+    while (k < 308i64) decreases (308i64 - k) {
+        if (b[k] != 0u8) { all_zero = false; }
+        k = k + 1i64;
+    }
+
+    int32:hchk = b[333i64] => int32;
+    int32:gchk = ((b[334i64] => int32) << 8i32) | (b[335i64] => int32);
+    string:sha = raw sha256_hex(data);
+    int32:sz = b.len =>! int32;
+
+    string:jrep = raw render_rom_checksums_json(
+        rom_path, sz, rom_banks, cart_type_byte, all_zero, hchk, gchk, sha, assembler_tag
+    );
+
+    pass RomAuditInfo{
+        valid: true,
+        size_bytes: sz,
+        logo_zeroed_48b: all_zero,
+        header_checksum: hchk,
+        global_checksum: gchk,
+        sha256: move(sha),
+        json_report: move(jrep)
+    };
+};
+
+// Patches 48 user-supplied external bytes into `$0104..$0133` and updates `$014D` & `$014E..$014F`.
+// Returns `0` on success, `2` if external logo file cannot be read or is not 48 bytes, `3` on ROM write failure.
+pub func:patch_external_boot_logo = int32(string:rom_path, string:logo_file_path) never fails {
+    Result<cstring>:lcp = to_cstring(logo_file_path);
+    if (lcp.is_error) { pass 2i32; }
+    Result<string>:lrd = read_file(lcp.value);
+    if (lrd.is_error) { pass 2i32; }
+    fixed uint8[]:lb = string_bytes(lrd.value);
+    if (lb.len != 48i64) { pass 2i32; }
+
+    Result<cstring>:rcp = to_cstring(rom_path);
+    if (rcp.is_error) { pass 3i32; }
+    Result<string>:rrd = read_file(rcp.value);
+    if (rrd.is_error) { pass 3i32; }
+    fixed uint8[]:rb = string_bytes(rrd.value);
+    if (rb.len < 32768i64) { pass 3i32; }
+
+    wild int8->:raw_buf = alloc(rb.len);
+    wild uint8->:ubuf = raw_buf =>! wild uint8->;
+    int64:i = 0i64;
+    while (i < rb.len) decreases (rb.len - i) {
+        ubuf[i] = rb[i];
+        i = i + 1i64;
+    }
+    int64:j = 0i64;
+    while (j < 48i64) decreases (48i64 - j) {
+        ubuf[260i64 + j] = lb[j];
+        j = j + 1i64;
+    }
+
+    // Recompute `$014D` header checksum (`$0134..$014C`)
+    int32:hx = 0i32;
+    int64:hi = 308i64;
+    while (hi <= 332i64) decreases (333i64 - hi) {
+        hx = (hx - (ubuf[hi] => int32) - 1i32) & 255i32;
+        hi = hi + 1i64;
+    }
+    ubuf[333i64] = hx =>! uint8;
+
+    // Recompute `$014E..$014F` big-endian global checksum (all bytes except `$014E..$014F`)
+    int32:gsum = 0i32;
+    int64:gi = 0i64;
+    while (gi < rb.len) decreases (rb.len - gi) {
+        if ((gi != 334i64) && (gi != 335i64)) {
+            gsum = (gsum + (ubuf[gi] => int32)) & 65535i32;
+        }
+        gi = gi + 1i64;
+    }
+    ubuf[334i64] = ((gsum >> 8i32) & 255i32) =>! uint8;
+    ubuf[335i64] = (gsum & 255i32) =>! uint8;
+
+    string:patched = string_concat(string_from_bytes(raw_buf, rb.len), "");
+    dalloc(raw_buf);
+
+    Result<NIL>:wr = write_file(rcp.value, patched);
+    if (wr.is_error) { pass 3i32; }
+    pass 0i32;
+};

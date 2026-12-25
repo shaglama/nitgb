@@ -1,0 +1,179 @@
+// nikos_bridge.npk — Supervised `NIKOS` (`ikos-analyzer` + `ikos-report`) Single-Call Hook Harness Bridge (Track H, WP-43)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:nikos_bridge;
+
+use "../lib/nproc.npk".*;
+use "../src/core/pool.npk".*;
+use "../src/core/intern.npk".*;
+
+pub struct:NikosHarnessIr = {
+    string:ll_text;
+    bool:has_init;
+    bool:has_frame;
+};
+
+pub struct:NikosResult = {
+    bool:ran;
+    bool:passed;
+    string:summary;
+};
+
+func:ll_defines_hook = bool(string:raw_ll, string:entry_mod, string:hook) never fails {
+    string:qsym = string_concat("@\"npk.", string_concat(entry_mod, string_concat(".", string_concat(hook, "\"("))));
+    if ((raw find_sub_from(raw_ll, qsym, 0i64)) >= 0i64) { pass true; }
+    string:usym = string_concat("@npk.", string_concat(entry_mod, string_concat(".", string_concat(hook, "("))));
+    pass ((raw find_sub_from(raw_ll, usym, 0i64)) >= 0i64);
+};
+
+// Appends closed zero-argument entry wrappers checking one call of each active cartridge hook
+// from zeroed state (`zeroinitializer`), sized to the real `GameState` struct byte count (`state_bytes`),
+// with stubbed hardware reads, so `ikos-analyzer` checks buffer bounds (`boa`), division by zero (`dbz`),
+// and nullity (`nullity`) against the actual state buffer bounds on that single-pass entry model.
+pub func:build_nikos_closed_harness_ll = NikosHarnessIr(string:raw_ll, string:entry_mod, int32:state_bytes) never fails {
+    bool:h_init = raw ll_defines_hook(raw_ll, entry_mod, "on_init");
+    bool:h_upd  = raw ll_defines_hook(raw_ll, entry_mod, "on_update");
+    bool:h_vbl  = raw ll_defines_hook(raw_ll, entry_mod, "on_vblank");
+    bool:h_sta  = raw ll_defines_hook(raw_ll, entry_mod, "on_stat");
+    bool:h_tim  = raw ll_defines_hook(raw_ll, entry_mod, "on_timer");
+    bool:h_ser  = raw ll_defines_hook(raw_ll, entry_mod, "on_serial");
+    bool:h_joy  = raw ll_defines_hook(raw_ll, entry_mod, "on_joypad");
+
+    int32:real_sz = state_bytes;
+    if (real_sz < 1i32) { real_sz = 1i32; }
+
+    bool:any_frame = h_upd || h_vbl || h_sta || h_tim || h_ser || h_joy;
+    StrBuf:sb = raw strbuf_new(32i64);
+    drop strbuf_put(@sb, raw_ll);
+    drop strbuf_line(@sb, "");
+    drop strbuf_line(@sb, "@__nitgb_nikos_tok = internal global [4 x i8] zeroinitializer, align 4");
+    drop strbuf_line(@sb, string_concat("@__nitgb_nikos_state = internal global [",
+        string_concat(int_to_string(real_sz => int64), " x i8] zeroinitializer, align 8")));
+
+    if (h_init) {
+        drop strbuf_line(@sb, "define void @__nitgb_nikos_init() {");
+        drop strbuf_line(@sb, "entry:");
+        drop strbuf_line(@sb, string_concat("  %_r0 = call { i32 } @\"npk.", string_concat(entry_mod, ".on_init\"(ptr @__nitgb_nikos_tok, ptr @__nitgb_nikos_state)")));
+        drop strbuf_line(@sb, "  ret void");
+        drop strbuf_line(@sb, "}");
+    }
+
+    if (any_frame) {
+        drop strbuf_line(@sb, "define void @__nitgb_nikos_frame() {");
+        drop strbuf_line(@sb, "entry:");
+        if (h_upd) {
+            drop strbuf_line(@sb, string_concat("  %_ru = call { i32 } @\"npk.", string_concat(entry_mod, ".on_update\"(ptr @__nitgb_nikos_state)")));
+        }
+        if (h_vbl) {
+            drop strbuf_line(@sb, string_concat("  %_rv = call { i32 } @\"npk.", string_concat(entry_mod, ".on_vblank\"(ptr @__nitgb_nikos_tok, ptr @__nitgb_nikos_state)")));
+        }
+        if (h_sta) {
+            drop strbuf_line(@sb, string_concat("  %_rs = call { i32 } @\"npk.", string_concat(entry_mod, ".on_stat\"(ptr @__nitgb_nikos_state)")));
+        }
+        if (h_tim) {
+            drop strbuf_line(@sb, string_concat("  %_rt = call { i32 } @\"npk.", string_concat(entry_mod, ".on_timer\"(ptr @__nitgb_nikos_state)")));
+        }
+        if (h_ser) {
+            drop strbuf_line(@sb, string_concat("  %_re = call { i32 } @\"npk.", string_concat(entry_mod, ".on_serial\"(ptr @__nitgb_nikos_state)")));
+        }
+        if (h_joy) {
+            drop strbuf_line(@sb, string_concat("  %_rj = call { i32 } @\"npk.", string_concat(entry_mod, ".on_joypad\"(ptr @__nitgb_nikos_state)")));
+        }
+        drop strbuf_line(@sb, "  ret void");
+        drop strbuf_line(@sb, "}");
+    }
+
+    pass NikosHarnessIr{
+        ll_text: raw strbuf_finish(@sb),
+        has_init: h_init,
+        has_frame: any_frame
+    };
+};
+
+func:sibling_ikos_report = string(string:ikos_exe) never fails {
+    if (raw str_ends(ikos_exe, "/ikos-analyzer")) {
+        string:dir = raw slice_safe(ikos_exe, 0i64, ikos_exe.len - 14i64);
+        pass string_concat(dir, "/ikos-report");
+    }
+    pass "ikos-report";
+};
+
+pub async func:run_nikos_on_bc = NikosResult(
+    string:ikos_exe,
+    string:ikos_report_exe,
+    string:bc_path,
+    string:db_path,
+    bool:has_init,
+    bool:has_frame,
+    ProcArgs->:env_p
+) {
+    if (ikos_exe.len == 0i64) {
+        pass NikosResult{ ran: false, passed: false, summary: "ikos-analyzer not found on PATH (or IKOS_ANALYZER / IKOS)" };
+    }
+    if ((!has_init) && (!has_frame)) {
+        pass NikosResult{ ran: true, passed: false, summary: "no DMG cartridge entry hooks found for NIKOS analysis" };
+    }
+
+    ProcArgs:a = raw args_init();
+    defer { drop args_free(@a); }
+    relay args_push(@a, ikos_exe);
+    relay args_push(@a, "-d=var-pack-dbm-congruence");
+    relay args_push(@a, "-a=boa");
+    relay args_push(@a, "-a=dbz");
+    relay args_push(@a, "-a=nullity");
+    relay args_push(@a, "-a=prover");
+    if (has_init) {
+        relay args_push(@a, "--entry-points=__nitgb_nikos_init");
+    }
+    if (has_frame) {
+        relay args_push(@a, "--entry-points=__nitgb_nikos_frame");
+    }
+    relay args_push(@a, "--log=error");
+    relay args_push(@a, "-o");
+    relay args_push(@a, db_path);
+    relay args_push(@a, bc_path);
+
+    Path:ep = relay path_parse(ikos_exe);
+    Proc:pr = relay proc_spawn(ep, @a, env_p);
+    Result<ProcExit>:wx = await proc_wait(move(pr), raw duration_secs(60i64));
+    if (wx.is_error) {
+        pass NikosResult{ ran: true, passed: false, summary: "ikos-analyzer timed out or failed to wait" };
+    }
+    string:an_out = string_concat(wx.value.out, wx.value.err);
+    if ((!wx.value.exited) || (wx.value.status != 0i64)) {
+        pass NikosResult{ ran: true, passed: false, summary: move(an_out) };
+    }
+
+    // Query `ikos-report` on the SQLite `.db` so unsafe checks or warnings always fail the gate
+    string:rep_exe = string_concat(ikos_report_exe, "");
+    if (rep_exe.len == 0i64) {
+        rep_exe = raw sibling_ikos_report(ikos_exe);
+    }
+    ProcArgs:ra = raw args_init();
+    defer { drop args_free(@ra); }
+    relay args_push(@ra, rep_exe);
+    relay args_push(@ra, "--color=no");
+    relay args_push(@ra, "--summary=full");
+    relay args_push(@ra, "--status-filter=error,warning");
+    relay args_push(@ra, db_path);
+
+    Path:rep_p = relay path_parse(rep_exe);
+    Proc:rpr = relay proc_spawn(rep_p, @ra, env_p);
+    Result<ProcExit>:rwx = await proc_wait(move(rpr), raw duration_secs(30i64));
+    if (rwx.is_error) {
+        pass NikosResult{ ran: true, passed: false, summary: "ikos-report timed out or failed to wait" };
+    }
+    string:rep_txt = string_concat(rwx.value.out, rwx.value.err);
+    bool:rep_ok = rwx.value.exited && (rwx.value.status == 0i64);
+    bool:zero_unsafe = ((raw find_sub_from(rep_txt, "Total number of definite unsafe checks: 0", 0i64)) >= 0i64);
+    bool:zero_warn   = ((raw find_sub_from(rep_txt, "Total number of warnings              : 0", 0i64)) >= 0i64);
+    bool:marked_safe = ((raw find_sub_from(rep_txt, "The program is SAFE", 0i64)) >= 0i64) ||
+                       ((raw find_sub_from(rep_txt, "The program is definitely SAFE", 0i64)) >= 0i64);
+    bool:any_unsafe  = ((raw find_sub_from(rep_txt, "UNSAFE", 0i64)) >= 0i64);
+
+    pass NikosResult{
+        ran: true,
+        passed: (rep_ok && zero_unsafe && zero_warn && marked_safe && (!any_unsafe)),
+        summary: string_concat(an_out, rep_txt)
+    };
+};

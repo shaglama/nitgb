@@ -1,0 +1,126 @@
+// rom0_guard.npk — `NITGB-VERIFY-004` (`ROM0` Vector/Section Overlap & Capacity), `005` (Zero-Logo) & `006` (`ROMX` Trampoline) Verifier (Track F, WP-37)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:rom0_guard;
+
+use "../core/intern.npk".*;
+use "../core/manifest.npk".*;
+use "../core/span_fmt.npk".*;
+use "../abi/frame_alloc.npk".*;
+use "../codegen/sm83_mir.npk".*;
+
+func:is_approved_fixed_rom0_section = bool(string:line) never fails {
+    if (raw str_starts(line, "SECTION \"Vec_Rst"))    { pass true; }
+    if (raw str_starts(line, "SECTION \"Vec_VBlank")) { pass true; }
+    if (raw str_starts(line, "SECTION \"Vec_Stat"))   { pass true; }
+    if (raw str_starts(line, "SECTION \"Vec_Timer"))  { pass true; }
+    if (raw str_starts(line, "SECTION \"Vec_Serial")) { pass true; }
+    if (raw str_starts(line, "SECTION \"Vec_Joypad")) { pass true; }
+    if (raw str_starts(line, "SECTION \"Cart_Header\", ROM0[$0100]")) { pass true; }
+    if (raw str_starts(line, "SECTION \"ROM0_Boot\", ROM0[$0150]"))   { pass true; }
+    pass false;
+};
+
+pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
+    string:asm_text,
+    CartManifest:cm,
+    FramePlan:_~fp,
+    List<Sm83Fn>:sm83_fns,
+    string:origin_npk
+) never fails {
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+
+    // 1. Scan `.asm` lines for unauthorized fixed `ROM0[$...]` overlaps (`NITGB-VERIFY-004`)
+    //    & verify 48-byte zero-logo (`ds 48, $00`, `NITGB-VERIFY-005`)!
+    //    (Note: HRAM / WRAM0 static frame overflows report `NITGB-VERIFY-007` (`1007`) alone via `hw_verifier.npk`!)
+    bool:in_header = false;
+    bool:saw_zero_logo = false;
+    fixed uint8[]:ab = string_bytes(asm_text);
+    int64:pos = 0i64;
+    int32:asm_ln = 1i32;
+    while (pos <= ab.len) decreases (ab.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(asm_text, 10u8, pos);
+        int64:end_p = ab.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:ln = raw trim_ascii(raw slice_safe(asm_text, pos, end_p));
+        pos = end_p + 1i64;
+
+        if (raw str_starts(ln, "SECTION ")) {
+            in_header = raw str_starts(ln, "SECTION \"Cart_Header\"");
+            if (((raw find_sub_from(ln, "ROM0[$", 0i64)) >= 0i64) && (!(raw is_approved_fixed_rom0_section(ln)))) {
+                drop list_push(@diags, raw make_diag(
+                    1004i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                    string_concat("NITGB-VERIFY-004: Unauthorized fixed-address ROM0 section overlaps vector/header space: ", ln)
+                ));
+            }
+        } else {
+            if (in_header) {
+                if (string_equals(ln, "ds 48, $00")) {
+                    saw_zero_logo = true;
+                } else {
+                    // Any `db` emitted inside `Cart_Header` BEFORE `ds 48, $00` places raw bytes in `$0104..$0133`!
+                    if ((!saw_zero_logo) && (raw str_starts(ln, "db "))) {
+                        drop list_push(@diags, raw make_diag(
+                            1005i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                            "NITGB-VERIFY-005: Raw byte data detected in Cart_Header logo region ($0104..$0133 must be `ds 48, $00`)"
+                        ));
+                    }
+                }
+            }
+        }
+        asm_ln = asm_ln + 1i32;
+    }
+
+    if (!saw_zero_logo) {
+        drop list_push(@diags, raw make_diag(
+            1005i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-005: Cart_Header is missing mandatory `ds 48, $00` zero-logo reservation at $0104..$0133"
+        ));
+    }
+
+    // 2. Verify `ROM0` code footprint (`<= 16384` B banked, `<= 32768` B tiny) & `NITGB-VERIFY-006` cross-bank calls
+    int32:rom0_code_bytes = 512i32; // crt0 + vectors + header reserve
+    int64:fi = 0i64;
+    while (fi < sm83_fns.count) decreases (sm83_fns.count - fi) {
+        int32:fn_bk = sm83_fns[fi].bank;
+        int64:ii = 0i64;
+        while (ii < sm83_fns[fi].items.count) decreases (sm83_fns[fi].items.count - ii) {
+            if (fn_bk == 0i32) {
+                rom0_code_bytes = rom0_code_bytes + sm83_fns[fi].items[ii].byte_len;
+            }
+            if ((!cm.tiny_32k) && sm83_fns[fi].items[ii].is_call) {
+                string:csym = string_concat(sm83_fns[fi].items[ii].callee_sym, "");
+                if ((!string_equals(csym, "f_nitgb_bcall")) && (!string_equals(csym, "h_oam_dma"))) {
+                    int64:cj = 0i64;
+                    while (cj < sm83_fns.count) decreases (sm83_fns.count - cj) {
+                        if (string_equals(sm83_fns[cj].asm_fn_sym, csym)) {
+                            int32:cbk = sm83_fns[cj].bank;
+                            if ((cbk > 0i32) && (cbk != fn_bk)) {
+                                drop list_push(@diags, raw make_diag(
+                                    1006i32, true, origin_npk, sm83_fns[fi].items[ii].dbg_line, sm83_fns[fi].items[ii].dbg_col, 0i32,
+                                    string_concat("NITGB-VERIFY-006: Direct cross-bank call from bank ", string_concat(int_to_string(fn_bk => int64),
+                                    string_concat(" to ", string_concat(csym, string_concat(" in ROMX bank ", string_concat(int_to_string(cbk => int64), " without f_nitgb_bcall"))))))
+                                ));
+                            }
+                            break;
+                        }
+                        cj = cj + 1i64;
+                    }
+                }
+            }
+            ii = ii + 1i64;
+        }
+        fi = fi + 1i64;
+    }
+
+    int32:rom0_cap = 16384i32;
+    if (cm.tiny_32k) { rom0_cap = 32768i32; }
+    if (rom0_code_bytes > rom0_cap) {
+        drop list_push(@diags, raw make_diag(
+            1004i32, true, origin_npk, 1i32, 1i32, 0i32,
+            string_concat("NITGB-VERIFY-004: ROM0 code size (", string_concat(int_to_string(rom0_code_bytes => int64), " B) exceeds fixed bank capacity"))
+        ));
+    }
+
+    pass diags;
+};

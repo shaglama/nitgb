@@ -1,0 +1,289 @@
+// manifest.npk — `nitgb.toml` Cartridge & Entry-Hook Configuration Parser (Track A, WP-02)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:manifest;
+
+use "./intern.npk".*;
+
+pub enum:CartMapper = {
+    RomOnly;   // $00 (32 KiB ROM0/ROMX, --tiny or 2 banks)
+    Mbc1;      // $01 (MBC1) or $03 (MBC1+RAM+BATTERY), max 128 ROM banks (32 when sram_banks > 1)
+    Mbc3;      // $11 (MBC3) or $13 (MBC3+RAM+BATTERY), max 128 ROM banks (2 MiB)
+    Mbc5;      // $19 (MBC5) or $1B (MBC5+RAM+BATTERY), max 512 ROM banks (8 MiB, 9-bit $2000/$3000)
+};
+
+pub struct:CartManifest = {
+    bool:ok;
+    string:error_msg;
+    string:title;            // Up to 15 uppercase ASCII bytes in $0134..$0142
+    string:entry_npk;        // Root `.npk` source path (relative to manifest dir)
+    CartMapper:mapper;
+    int32:rom_banks;         // Power of 2 in {2, 4, 8, 16, 32, 64, 128, 256, 512}, bounded per mapper
+    int32:sram_banks;        // Valid DMG header RAM bank count in {0, 1, 4, 8, 16}
+    bool:tiny_32k;           // True when linear 32 KiB ROM0 (`--tiny`)
+    bool:strict_wcet;        // Enforce VBlank <= 4560T & Stat <= 80T
+    string:fn_init;          // e.g. "on_init"
+    string:fn_update;        // e.g. "on_update"
+    string:fn_vblank;        // e.g. "on_vblank" (empty if unused)
+    string:fn_stat;          // e.g. "on_stat"   (empty if unused)
+    string:fn_timer;         // e.g. "on_timer"  (empty if unused)
+    string:fn_serial;        // e.g. "on_serial" (empty if unused)
+    string:fn_joypad;        // e.g. "on_joypad" (empty if unused)
+};
+
+pub func:default_cart_manifest = CartManifest() never fails {
+    pass CartManifest{
+        ok: true,
+        error_msg: "",
+        title: "NITGB CART",
+        entry_npk: "main.npk",
+        mapper: CartMapper.RomOnly,
+        rom_banks: 2i32,
+        sram_banks: 0i32,
+        tiny_32k: true,
+        strict_wcet: true,
+        fn_init: "on_init",
+        fn_update: "on_update",
+        fn_vblank: "on_vblank",
+        fn_stat: "",
+        fn_timer: "",
+        fn_serial: "",
+        fn_joypad: ""
+    };
+};
+
+pub func:cart_type_byte = int32(CartManifest->:m) never fails {
+    pick (m.mapper) {
+        (CartMapper.RomOnly) { pass 0i32; },
+        (CartMapper.Mbc1) {
+            if (m.sram_banks > 0i32) { pass 3i32; }
+            pass 1i32;
+        },
+        (CartMapper.Mbc3) {
+            if (m.sram_banks > 0i32) { pass 19i32; }
+            pass 17i32;
+        },
+        (CartMapper.Mbc5) {
+            if (m.sram_banks > 0i32) { pass 27i32; }
+            pass 25i32;
+        }
+    }
+    pass 0i32;
+};
+
+pub func:rom_size_header_code = int32(int32:rom_banks) never fails {
+    if (rom_banks == 2i32)   { pass 0i32; } // 32 KiB
+    if (rom_banks == 4i32)   { pass 1i32; } // 64 KiB
+    if (rom_banks == 8i32)   { pass 2i32; } // 128 KiB
+    if (rom_banks == 16i32)  { pass 3i32; } // 256 KiB
+    if (rom_banks == 32i32)  { pass 4i32; } // 512 KiB
+    if (rom_banks == 64i32)  { pass 5i32; } // 1 MiB
+    if (rom_banks == 128i32) { pass 6i32; } // 2 MiB
+    if (rom_banks == 256i32) { pass 7i32; } // 4 MiB
+    if (rom_banks == 512i32) { pass 8i32; } // 8 MiB (512 banks)
+    pass -1i32;
+};
+
+// Maps `sram_banks` (8 KiB banks) to Pan Docs DMG header `$0149` RAM size byte:
+//   0 -> $00 (0 KiB), 1 -> $02 (8 KiB), 4 -> $03 (32 KiB), 8 -> $05 (64 KiB), 16 -> $04 (128 KiB);
+//   returns -1 for any unsupported bank count (e.g. 2).
+pub func:sram_size_header_code = int32(int32:sram_banks) never fails {
+    if (sram_banks == 0i32)  { pass 0i32; }
+    if (sram_banks == 1i32)  { pass 2i32; }
+    if (sram_banks == 4i32)  { pass 3i32; }
+    if (sram_banks == 8i32)  { pass 5i32; }
+    if (sram_banks == 16i32) { pass 4i32; }
+    pass -1i32;
+};
+
+func:unquote_toml_str = string(string:val) never fails {
+    string:t = raw trim_ascii(val);
+    fixed uint8[]:b = string_bytes(t);
+    if ((b.len >= 2i64) && (b[0i64] == 34u8) && (b[b.len - 1i64] == 34u8)) {
+        pass (raw slice_safe(t, 1i64, b.len - 1i64));
+    }
+    pass t;
+};
+
+func:strip_toml_comment = string(string:line) never fails {
+    fixed uint8[]:b = string_bytes(line);
+    bool:in_q = false;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 34u8) { in_q = !in_q; }
+        if ((!in_q) && (c == 35u8)) { // '#'
+            pass (raw slice_safe(line, 0i64, i));
+        }
+        i = i + 1i64;
+    }
+    pass string_concat(line, "");
+};
+
+pub func:parse_cart_manifest = CartManifest(string:toml_text) never fails {
+    CartManifest:m = raw default_cart_manifest();
+    fixed uint8[]:b = string_bytes(toml_text);
+    int64:pos = 0i64;
+    while (pos <= b.len) decreases (b.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(toml_text, 10u8, pos);
+        int64:line_end = b.len;
+        if (nl >= 0i64) { line_end = nl; }
+        string:raw_ln = raw slice_safe(toml_text, pos, line_end);
+        pos = line_end + 1i64;
+
+        string:ln = raw trim_ascii(raw strip_toml_comment(raw_ln));
+        if ((ln.len == 0i64) || (raw str_starts(ln, "["))) {
+            continue;
+        }
+        int64:eq = raw find_byte_from(ln, 61u8, 0i64); // '='
+        if (eq <= 0i64) {
+            m.ok = false;
+            m.error_msg = string_concat("Malformed nitgb.toml line: ", ln);
+            pass m;
+        }
+        string:key = raw trim_ascii(raw slice_safe(ln, 0i64, eq));
+        string:val = raw trim_ascii(raw slice_safe(ln, eq + 1i64, ln.len));
+        string:sval = raw unquote_toml_str(val);
+
+        if (string_equals(key, "title")) {
+            if (sval.len > 15i64) {
+                m.ok = false;
+                m.error_msg = "Cartridge title exceeds 15 ASCII bytes";
+                pass m;
+            }
+            m.title = string_concat(sval, "");
+        } else {
+            if (string_equals(key, "entry")) {
+                m.entry_npk = string_concat(sval, "");
+            } else {
+                if (string_equals(key, "cartridge") || string_equals(key, "mbc")) {
+                    if (string_equals(sval, "rom_only")) {
+                        m.mapper = CartMapper.RomOnly;
+                    } else {
+                        if (string_equals(sval, "mbc1")) {
+                            m.mapper = CartMapper.Mbc1;
+                            m.tiny_32k = false;
+                        } else {
+                            if (string_equals(sval, "mbc3")) {
+                                m.mapper = CartMapper.Mbc3;
+                                m.tiny_32k = false;
+                            } else {
+                                if (string_equals(sval, "mbc5")) {
+                                    m.mapper = CartMapper.Mbc5;
+                                    m.tiny_32k = false;
+                                } else {
+                                    m.ok = false;
+                                    m.error_msg = string_concat("Unknown cartridge mapper: ", sval);
+                                    pass m;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (string_equals(key, "rom_banks")) {
+                        bool:rb_ok = false;
+                        int64:rb64 = raw parse_i64_dec_checked(val, @rb_ok);
+                        int32:rb = -1i32;
+                        if (rb_ok && (rb64 >= 2i64) && (rb64 <= 512i64)) {
+                            rb = rb64 =>! int32;
+                        }
+                        if ((raw rom_size_header_code(rb)) < 0i32) {
+                            m.ok = false;
+                            m.error_msg = "rom_banks must be a valid DMG power of two in {2, 4, 8, 16, 32, 64, 128, 256, 512}";
+                            pass m;
+                        }
+                        m.rom_banks = rb;
+                        if (rb > 2i32) { m.tiny_32k = false; }
+                    } else {
+                        if (string_equals(key, "sram_banks")) {
+                            bool:sb_ok = false;
+                            int64:sb64 = raw parse_i64_dec_checked(val, @sb_ok);
+                            int32:sbk = -1i32;
+                            if (sb_ok && (sb64 >= 0i64) && (sb64 <= 16i64)) {
+                                sbk = sb64 =>! int32;
+                            }
+                            if ((raw sram_size_header_code(sbk)) < 0i32) {
+                                m.ok = false;
+                                m.error_msg = "sram_banks must be one of {0, 1, 4, 8, 16}";
+                                pass m;
+                            }
+                            m.sram_banks = sbk;
+                        } else {
+                            if (string_equals(key, "tiny")) {
+                                m.tiny_32k = string_equals(val, "true");
+                            } else {
+                                if (string_equals(key, "strict_wcet")) {
+                                    m.strict_wcet = !string_equals(val, "false");
+                                } else {
+                                    if (string_equals(key, "fn_init"))   { m.fn_init = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_update")) { m.fn_update = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_vblank")) { m.fn_vblank = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_stat"))   { m.fn_stat = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_timer"))  { m.fn_timer = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_serial")) { m.fn_serial = string_concat(sval, ""); }
+                                    if (string_equals(key, "fn_joypad")) { m.fn_joypad = string_concat(sval, ""); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ((m.mapper == CartMapper.RomOnly) && (m.sram_banks > 0i32)) {
+        m.ok = false;
+        m.error_msg = "rom_only cartridge does not support save-RAM (sram_banks must be 0)";
+        pass m;
+    }
+    if (((m.mapper == CartMapper.Mbc1) || (m.mapper == CartMapper.Mbc3)) && (m.sram_banks > 4i32)) {
+        m.ok = false;
+        m.error_msg = "mbc1/mbc3 cartridges support at most 4 save-RAM banks (use mbc5 for 8 or 16 banks)";
+        pass m;
+    }
+    if ((m.mapper == CartMapper.RomOnly) && (m.rom_banks > 2i32)) {
+        m.ok = false;
+        m.error_msg = "rom_only cartridge supports at most 2 ROM banks (32 KiB)";
+        pass m;
+    }
+    if ((m.mapper == CartMapper.Mbc1) && (m.rom_banks > 128i32)) {
+        m.ok = false;
+        m.error_msg = "mbc1 cartridge supports at most 128 ROM banks (2 MiB; use mbc5 for 256 or 512 banks)";
+        pass m;
+    }
+    if ((m.mapper == CartMapper.Mbc1) && (m.sram_banks > 1i32) && (m.rom_banks > 32i32)) {
+        m.ok = false;
+        m.error_msg = "mbc1 cartridge with >1 save-RAM bank supports at most 32 ROM banks (512 KiB; $4000 upper bits shared with RAM banking — use mbc5)";
+        pass m;
+    }
+    if ((m.mapper == CartMapper.Mbc3) && (m.rom_banks > 128i32)) {
+        m.ok = false;
+        m.error_msg = "mbc3 cartridge supports at most 128 ROM banks (2 MiB, 7-bit $2000 register; use mbc5 for 256 or 512 banks)";
+        pass m;
+    }
+    if (m.tiny_32k && ((m.mapper != CartMapper.RomOnly) || (m.rom_banks > 2i32))) {
+        m.ok = false;
+        m.error_msg = "tiny = true is only valid for 32 KiB rom_only cartridges (rom_banks = 2)";
+        pass m;
+    }
+    pass m;
+};
+
+pub func:cart_type_byte_val = int32(CartManifest:m) never fails {
+    pick (m.mapper) {
+        (CartMapper.RomOnly) { pass 0i32; },
+        (CartMapper.Mbc1) {
+            if (m.sram_banks > 0i32) { pass 3i32; }
+            pass 1i32;
+        },
+        (CartMapper.Mbc3) {
+            if (m.sram_banks > 0i32) { pass 19i32; }
+            pass 17i32;
+        },
+        (CartMapper.Mbc5) {
+            if (m.sram_banks > 0i32) { pass 27i32; }
+            pass 25i32;
+        }
+    }
+    pass 0i32;
+};

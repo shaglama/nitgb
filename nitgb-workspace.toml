@@ -1,0 +1,119 @@
+# nitgb-workspace.toml — Frozen Multi-Agent Workspace & Toolchain Manifest
+# Project: nitgb (Pure-Nitpick DMG / Sharp SM83 SDK, Lowerer & Hardware Verifier)
+# Specification Anchor: nitsm83 & RGBDS 1.0.4 Dual-Assembler Interface (2026-12-24)
+
+[workspace]
+name = "nitgb"
+display_name = "nitgb — Pure-Nitpick DMG Game Boy SDK & SM83 Compiler"
+version = "1.0.0"
+spec_date = "2026-12-24"
+priority_hierarchy = ["safety", "correctness", "performance"]
+npkc_flags = ["--extra-picky=no-wildx"]
+
+[toolchain]
+npkc_min_version = "0.90.0"
+nitpick_verified_commit = "3f8b455"
+llvm_version = "20.1.8"
+sm83_opt_pipeline = "function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),dce"
+nikos_opt_pipeline = "function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,lower-switch),dce"
+primary_assembler = "nitsm83"
+differential_assembler = "rgbds-1.0.4"
+nitsm83_default_flags = ["--dmg", "--pad", "0"]
+rgbds_equiv_link_flags = ["-d", "-p", "0"]
+rgbds_equiv_fix_flags = ["-f", "hg", "-p", "0", "-t", "<TITLE>", "-m", "<CART_HEX>"]
+ci_emulators = ["PyBoy-2.9.1"]
+formal_verifiers = ["npkc-type-and-rules", "nikos-ikos-analyzer"]
+static_verifiers = ["nitgb-verify"]
+
+[hardware_budgets]
+dmg_cpu_hz = 4194304
+vblank_max_tcycles = 4560
+oam_dma_tcycles = 648
+oam_dma_max_bytes = 10
+hblank_post_mode0_max_tcycles = 80
+hram_oam_dma_range = "$FF80..$FF89"
+hram_runtime_state_range = "$FF8A..$FF8D"
+hram_bank_shadow_addr = "$FF8A"
+hram_bcall_arg_a_addr = "$FF8B"
+hram_bcall_ret_a_addr = "$FF8C"
+hram_vblank_done_addr = "$FF8D"
+hram_static_frames_range = "$FF8E..$FFFE"
+hram_static_frames_max_bytes = 113
+wram0_range = "$C000..$DFFF"
+wram0_max_bytes = 8192
+max_union_nesting = 60
+nitsm83_hard_nesting_limit = 64
+rom0_fixed_vectors_range = "$0000..$0067"
+rom0_fixed_header_range = "$0100..$014F"
+rom0_zero_logo_range = "$0104..$0133"
+rom0_zero_logo_bytes = 48
+bcall_trampoline_bytes = 28
+bcall_mbc5_trampoline_bytes = 48
+
+[nitsm83_compliance]
+mandatory_global_prefixes = ["f_", "k_", "v_", "h_"]
+mandatory_local_prefix = ".l_"
+max_dots_in_label = 1
+allow_local_before_global_in_section = false
+require_colon_on_all_labels = true
+constant_syntax = "DEF k_name EQU expr"
+memory_bracket = "[]"
+math_grouping = "()"
+ship_bundled_logo_bytes = false
+external_logo_opt_in_flag = "--boot-logo-file"
+inline_boot_ram_clear_before_sp_or_call = true
+pre_relax_jr_range = [-128, 127]
+pre_relax_monotonic_fixpoint = true
+
+[binaries]
+core_filter = "src/nitgb_core.npk"
+cli_driver = "driver/nitgb.npk"
+phase0_seed = "phase0-seed/src/nitgb_seed.npk"
+
+[execution_plan]
+stages = ["Stage 0", "Stage 1", "Stage 2", "Stage 3", "Stage 4", "Stage 5"]
+tracks = ["Track A", "Track B", "Track C", "Track D", "Track E", "Track F", "Track G", "Track H"]
+work_package_count = 48
+frozen_port_count = 14
+acceptance_gate_count = 30
+trophy_cartridge_rungs = 6
+
+[tracks.A]
+name = "Phase-0 Contracts, Core Arenas, Mangler & nitgb-core Entry"
+owned_prefixes = ["phase0-seed/", "src/contracts/", "src/core/", "src/nitgb_core.npk"]
+ports_produced = ["PORT-01"]
+
+[tracks.B]
+name = "libnitgb Capability-Token Hardware SDK & comptime Assets"
+owned_prefixes = ["sdk/hw.npk", "sdk/ppu.npk", "sdk/oam.npk", "sdk/apu.npk", "sdk/joypad.npk", "sdk/timer.npk", "sdk/bcd.npk", "sdk/gfx.npk", "sdk/font8x8.npk", "sdk/cart.npk", "sdk/lib.npk"]
+ports_produced = ["PORT-02", "PORT-03", "PORT-04"]
+
+[tracks.C]
+name = "Post-opt LLVM 20.1.8 Textual IR Reader & i64->i16 Narrower"
+owned_prefixes = ["src/ir/"]
+ports_produced = ["PORT-05"]
+
+[tracks.D]
+name = "5-Root Preemption Call-Graph, Static UNION Frames & NitGbABI v1"
+owned_prefixes = ["src/abi/"]
+ports_produced = ["PORT-06", "PORT-07", "PORT-08"]
+
+[tracks.E]
+name = "Sharp SM83 ISel, Parallel-Copy De-SSA, jr/jp Relax & nitsm83 Emitter"
+owned_prefixes = ["src/codegen/"]
+ports_produced = ["PORT-09", "PORT-10", "PORT-12"]
+
+[tracks.F]
+name = "nitgb-verify Static ISR Clobber, WCET & Bank/Vector Auditor"
+owned_prefixes = ["src/verify/"]
+ports_produced = ["PORT-11"]
+
+[tracks.G]
+name = "Host Simulator (sdk/sim.npk), Differential Oracles & 6-Rung Cartridges"
+owned_prefixes = ["sdk/sim.npk", "tests/", "examples/"]
+ports_produced = ["PORT-14"]
+
+[tracks.H]
+name = "nitgb CLI Driver (lib/nproc.npk), Remapper & Full-Stack CI Gate"
+owned_prefixes = ["driver/", "nitpick.toml", "scripts/"]
+ports_produced = ["PORT-13"]

@@ -1,0 +1,350 @@
+// test_ir_abi.npk — Unit Suite for LLVM 20.1.8 IR Reader, Interval-Proven 16-Bit Narrowing, Status-Zero Proof, Banked Constants, Mangling, 5-Root Cloning & Unsupported-IR Rejection (Track G, WP-24)
+
+mod:test_ir_abi;
+
+use "../../src/core/manifest.npk".*;
+use "../../src/core/intern.npk".*;
+use "../../src/core/mangle.npk".*;
+use "../../src/contracts/diag_catalog.npk".{has_safe_nitsm83_prefix};
+use "../../src/ir/ll_lexer.npk".*;
+use "../../src/ir/ll_reader.npk".*;
+use "../../src/ir/ll_narrow.npk".*;
+use "../../src/abi/callgraph.npk".*;
+use "../../src/abi/root_clone.npk".*;
+use "../../src/abi/frame_alloc.npk".*;
+use "../../src/abi/abi_lower.npk".*;
+use "../../src/abi/bank_plan.npk".*;
+use "../../src/compile_api.npk".*;
+
+func:has_diag_code = bool(CoreCompileOutput:res, int32:code) never fails {
+    int64:i = 0i64;
+    while (i < res.report.diags.count) decreases (res.report.diags.count - i) {
+        if (res.report.diags[i].code == code) {
+            pass true;
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:check_2002 = bool(string:ir_txt, string:toml_txt) never fails {
+    CoreCompileOutput:res = raw compile_ll_to_sm83(ir_txt, toml_txt, "neg.npk", "neg.asm");
+    pass ((!res.ok) && (raw has_diag_code(res, 2002i32)));
+};
+
+fixed string[158]:K_RESERVED = [
+    "a", "b", "c", "d", "e", "f", "h", "l", "af", "bc", "de", "hl", "sp",
+    "z", "nz", "nc", "hli", "hld",
+    "adc", "add", "and", "bit", "call", "ccf", "cp", "cpl", "daa", "di", "ei",
+    "halt", "inc", "dec", "jp", "jr", "ld", "ldh", "ldio", "nop", "or", "pop",
+    "push", "res", "ret", "reti", "rl", "rla", "rlc", "rlca", "rr", "rra",
+    "rrc", "rrca", "rst", "sbc", "scf", "set", "sla", "sra", "srl", "stop",
+    "sub", "swap", "xor",
+    "section", "fragment", "rom0", "romx", "vram", "sram", "wram0", "wramx",
+    "oam", "hram", "bank", "align", "load", "endl", "union", "nextu", "endu",
+    "db", "dw", "dl", "ds", "def", "equ", "equs", "rb", "rw", "rl_dir", "rsreset",
+    "rsset", "redef", "purge", "export", "include", "incbin", "charmap",
+    "newcharmap", "setcharmap", "pushc", "popc", "pushs", "pops", "pusho",
+    "popo", "opt", "fail", "warn", "assert", "static_assert", "print", "println",
+    "if", "elif", "else", "endif", "rept", "for", "endr", "break", "macro",
+    "endm", "shift",
+    "high", "low", "bitwidth", "tzcount", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "mul", "div", "pow", "log", "round", "ceil", "floor",
+    "fmod", "strlen", "strcat", "strcmp", "strin", "strrin", "strsub", "strupr",
+    "strlwr", "strrpl", "strfmt", "incharset", "charsub", "charlen", "isconst",
+    "def_fn"
+];
+
+func:word_in_reserved = bool(string:sym) never fails {
+    int64:i = 0i64;
+    while (i < K_RESERVED.len) decreases (K_RESERVED.len - i) {
+        if (string_equals(sym, K_RESERVED[i])) {
+            pass true;
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:main = int32(cstring[]:_~argv) {
+    // 1. Shared helper `@npk.g.util` called from BOTH `on_update` (`MainRoot`) and `on_vblank` (`VBlankRoot`),
+    //    plus sibling helpers `sib_a` and `sib_b` at depth 1 under `on_update` (must form a `UNION` in `WRAM0`).
+    string:ir = "%GameState = type { i8, i8 }\ndefine { i8, i32 } @npk.g.util(i8 %x) {\nentry:\n  %r = add i8 %x, 1\n  %t0 = insertvalue { i8, i32 } zeroinitializer, i8 %r, 0\n  ret { i8, i32 } %t0\n}\ndefine { i32 } @npk.g.sib_a(i16 %p) {\nentry:\n  %q = add i16 %p, 4\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.g.sib_b(i16 %p) {\nentry:\n  %q = sub i16 %p, 1\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %u = call { i8, i32 } @npk.g.util(i8 3)\n  %a = call { i32 } @npk.g.sib_a(i16 255)\n  %b = call { i32 } @npk.g.sib_b(i16 256)\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.g.on_vblank(ptr %s) {\nentry:\n  %v = call { i8, i32 } @npk.g.util(i8 7)\n  ret { i32 } zeroinitializer\n}\n";
+
+    CartManifest:cm = raw default_cart_manifest();
+    LlModule:m0 = raw ll_parse_module(ir, "shared_test.npk");
+    LlModule:m1 = raw ll_narrow_module(m0);
+    CallGraph:cg0 = raw build_callgraph(m1, cm);
+    if (!cg0.acyclic) { exit 10i32; }
+
+    // Shared `util` must clone into `@npk.g.util__r_vbl` so `MainRoot` and `VBlankRoot` have 0 frame overlap
+    LlModule:m2 = raw clone_shared_root_helpers(m1, cg0);
+    if (m2.fns.count != 6i64) { exit 11i32; }
+    CallGraph:cg = raw build_callgraph(m2, cm);
+    FramePlan:fp = raw allocate_static_frames(m2, cg);
+    if ((!fp.fits_hram) || (!fp.fits_wram) || (fp.diags.count != 0i64)) { exit 12i32; }
+
+    List<FnAbiSig>:sigs = raw build_module_abi(m2, fp);
+    BankPlan:bp = raw build_bank_plan(m2, cm, fp);
+    if ((sigs.count != 6i64) || bp.uses_trampoline) { exit 13i32; }
+
+    // 2. Verify recursion rejection (`NitGbDiagCode::UnsupportedRecursion` = 2001)
+    string:rec_ir = "define { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %c = call { i32 } @npk.g.on_update(ptr %s)\n  ret { i32 } zeroinitializer\n}\n";
+    LlModule:rm = raw ll_narrow_module(raw ll_parse_module(rec_ir, "rec.npk"));
+    CallGraph:rcg = raw build_callgraph(rm, cm);
+    if (rcg.acyclic || (rcg.diags.count == 0i64) || (rcg.diags[0i64].code != 2001i32)) {
+        exit 14i32;
+    }
+
+    // 3. Collision-free injective symbol mangling, `_L` local-vs-global separation (`C5`), & all 158 reserved words
+    if (string_equals(raw mangle_fn_sym("@a.b"), raw mangle_fn_sym("@a__b"))) { exit 15i32; }
+    if (string_equals(raw mangle_fn_sym("@a_b"), raw mangle_fn_sym("@a_ub"))) { exit 16i32; }
+    if (string_equals(raw mangle_fn_sym("@a-b"), raw mangle_fn_sym("@a_mb"))) { exit 17i32; }
+    if (string_equals(raw mangle_fn_sym("@a$b"), raw mangle_fn_sym("@a_db"))) { exit 18i32; }
+    if (string_equals(raw mangle_wram_var("@mod.v"), raw mangle_wram_var("@mod__v"))) { exit 19i32; }
+    if (string_equals(raw mangle_fn_sym("@npk.foo"), raw mangle_fn_sym("@foo"))) { exit 22i32; }
+    if (string_equals(raw mangle_fn_local_wram("@f", "%ux"), raw mangle_wram_var("@f_x"))) { exit 43i32; }
+    if (string_equals(raw mangle_fn_local_hram("@f", "%ux"), raw mangle_hram_var("@f_x"))) { exit 44i32; }
+
+    int64:rw_i = 0i64;
+    while (rw_i < K_RESERVED.len) decreases (K_RESERVED.len - rw_i) {
+        string:w = string_concat(K_RESERVED[rw_i], "");
+        string:mf = raw mangle_fn_sym(w);
+        string:mk = raw mangle_rom_const(w);
+        string:mv = raw mangle_wram_var(w);
+        string:mh = raw mangle_hram_var(w);
+        string:ml = raw mangle_bb_label(w);
+        if ((!(raw has_safe_nitsm83_prefix(mf))) || (raw word_in_reserved(mf))) { exit 23i32; }
+        if ((!(raw has_safe_nitsm83_prefix(mk))) || (raw word_in_reserved(mk))) { exit 24i32; }
+        if ((!(raw has_safe_nitsm83_prefix(mv))) || (raw word_in_reserved(mv))) { exit 25i32; }
+        if ((!(raw has_safe_nitsm83_prefix(mh))) || (raw word_in_reserved(mh))) { exit 26i32; }
+        if ((!(raw has_safe_nitsm83_prefix(ml))) || (raw word_in_reserved(ml))) { exit 27i32; }
+        rw_i = rw_i + 1i64;
+    }
+
+    // 4. `AT-10` & Round-3 `A1..A5`, `A7..A11`, `C4` unsupported-IR rejections (`NITGB-LOWER-002` = `2002`)
+    string:base_toml = "[package]\nname = \"neg_ir\"\nentry = \"neg.npk\"\n[cartridge]\ntitle = \"NEG IR\"\nmbc = \"rom_only\"\nrom_banks = 2\n";
+
+    if (!(raw check_2002("declare i8 @host_mystery_fn(i8)\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = call i8 @host_mystery_fn(i8 9)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 20i32; }
+    if (!(raw check_2002("declare ptr @calloc(i64, i64)\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %p = call ptr @calloc(i64 1, i64 16)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 21i32; }
+    if (!(raw check_2002("define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %f = fadd float 1.0, 2.0\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 28i32; }
+    if (!(raw check_2002("define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = call i8 %fn_ptr(i8 1)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 29i32; }
+    if (!(raw check_2002("define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %l = load i32, ptr %s\n  %q = sdiv i32 %l, 3\n  store i32 %q, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 30i32; }
+    if (!(raw check_2002("define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %l = load i8, ptr %s\n  %z = zext i8 %l to i32\n  %x = add i32 %z, 70000\n  %t = trunc i32 %x to i8\n  store i8 %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 31i32; }
+
+    // `A1`: `i32` overflow (`[0, 65535] + 40000 = [40000, 105535]`), signed cmp on unsigned `[0, 65535]` (`40000 <s 100`),
+    //       cross-domain `eq` (`[0, 65535] == -1`), and `store i32` MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %u = zext i16 %v to i32\n  %w = add i32 %u, 40000\n  %c = icmp ult i32 %w, 50000\n  %b = zext i1 %c to i16\n  store i16 %b, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 45i32; }
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %u = zext i16 %v to i32\n  %c = icmp slt i32 %u, 100\n  %b = zext i1 %c to i16\n  store i16 %b, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 46i32; }
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %u = zext i16 %v to i32\n  %c = icmp eq i32 %u, -1\n  %b = zext i1 %c to i16\n  store i16 %b, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 47i32; }
+    if (!(raw check_2002("%GameState = type { [4 x i8] }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  store i32 5, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 48i32; }
+
+    // `A1` & `C4` POSITIVE control: interval-proven `i32` (`zext i8 + 100 <s 300`) and `and i32 %x, 65535` MUST succeed!
+    string:ok_i32_ir = "%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %e = sext i16 %v to i32\n  %m = and i32 %e, 65535\n  %t = trunc i32 %m to i16\n  %lo = trunc i16 %t to i8\n  %z = zext i8 %lo to i32\n  %sum = add i32 %z, 100\n  %cmp = icmp slt i32 %sum, 300\n  %res = select i1 %cmp, i16 %t, i16 0\n  store i16 %res, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:ok_i32_res = raw compile_ll_to_sm83(ok_i32_ir, base_toml, "neg.npk", "neg.asm");
+    if (!ok_i32_res.ok) { exit 49i32; }
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %e = sext i16 %v to i32\n  %m = and i32 %e, 131071\n  %c = icmp eq i32 %m, 70000\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 50i32; }
+
+    // `A2`: `switch` with out-of-range case `70000` or negative case `-1` on `[0, 65535]` selector MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i32\n  switch i32 %z, label %d [\n    i32 70000, label %h\n  ]\nh:\n  store i8 1, ptr %s\n  br label %d\nd:\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 51i32; }
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i16, ptr %s\n  %z = zext i16 %v to i32\n  switch i32 %z, label %d [\n    i32 -1, label %h\n  ]\nh:\n  store i16 1, ptr %s\n  br label %d\nd:\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 52i32; }
+
+    // `A3`: `insertvalue` with out-of-range `i32` constant `70000` MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.bad_iv() {\nentry:\n  %t = insertvalue { i8, i32 } zeroinitializer, i32 70000, 1\n  ret { i8, i32 } %t\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %r = call { i8, i32 } @npk.neg.bad_iv()\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 53i32; }
+
+    // `A4`: `parse_i64_dec_checked` rejects `> INT64_MAX` (`9223372036854775808`) and `ll_validate` fails `2002` (never wraps to `0`)!
+    bool:p64_ok = true;
+    discard(raw parse_i64_dec_checked("9223372036854775808", @p64_ok));
+    if (p64_ok) { exit 54i32; }
+    bool:p64_min_ok = false;
+    int64:p64_min = raw parse_i64_dec_checked("-9223372036854775808", @p64_min_ok);
+    if ((!p64_min_ok) || (p64_min >= 0i64)) { exit 55i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i64\n  %x = add i64 %z, 18446744073709551616\n  %t = trunc i64 %x to i8\n  store i8 %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 56i32; }
+
+    // `A5` & `A11`: odd integer widths (`i24`, `i128`) and SIMD vectors (`<4 x i8>`) MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i24\n  %y = add i24 %z, 1\n  %t = trunc i24 %y to i8\n  store i8 %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 57i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i128\n  %y = add i128 %z, 1\n  %t = trunc i128 %y to i8\n  store i8 %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 58i32; }
+    if (!(raw check_2002("%GameState = type { [4 x i8] }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load <4 x i8>, ptr %s\n  store <4 x i8> %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 59i32; }
+
+    // `A7`: Multi-index GEP walking: 5-index nested struct/array GEP succeeds,
+    //       while trailing index past scalar, dynamic struct field index, or 2 dynamic indices MUST fail `2002`!
+    string:gep4_ir = "%Row = type { [4 x i16] }\n%GameState = type { [2 x %Row], i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %ip = getelementptr %GameState, ptr %s, i32 0, i32 1\n  %iv = load i8, ptr %ip\n  %im = and i8 %iv, 3\n  %iz = zext i8 %im to i64\n  %ep = getelementptr %GameState, ptr %s, i32 0, i32 0, i64 1, i32 0, i64 %iz\n  store i16 77, ptr %ep\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:gep4_res = raw compile_ll_to_sm83(gep4_ir, base_toml, "neg.npk", "neg.asm");
+    if (!gep4_res.ok) { exit 60i32; }
+    if (!(raw check_2002("%GameState = type { [4 x i8] }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %ep = getelementptr [4 x i8], ptr %s, i64 0, i64 1, i64 0\n  store i8 1, ptr %ep\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 61i32; }
+    if (!(raw check_2002("%GameState = type { i8, i16 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i32\n  %ep = getelementptr %GameState, ptr %s, i32 0, i32 %z\n  store i8 1, ptr %ep\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 62i32; }
+    if (!(raw check_2002("%GameState = type { [4 x [4 x i8]] }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %i = zext i8 %v to i64\n  %ep = getelementptr [4 x [4 x i8]], ptr %s, i64 0, i64 %i, i64 %i\n  store i8 1, ptr %ep\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 63i32; }
+
+    // `A8` & `B4`: `ll_type_byte_size("ptr")` == 8 (`x86_64` ABI layout), and `ptr` inside `GameState`, `alloca`, or global fails `2002`!
+    List<NamedStructTy>:empty_tys = raw list_init::<NamedStructTy>(1i64);
+    if ((raw ll_type_byte_size("ptr", @empty_tys)) != 8i32) { exit 64i32; }
+    if (!(raw check_2002("%GameState = type { ptr, i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %p = getelementptr %GameState, ptr %s, i32 0, i32 1\n  store i8 1, ptr %p\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 65i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %lp = alloca ptr\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 66i32; }
+    if (!(raw check_2002("@g_ptr = global ptr null\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  store i8 1, ptr @g_ptr\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 67i32; }
+
+    // `A9`: Without `--raw-ll` (`declared_state_bytes == 0`), escaping `%s` to `call` MUST fail `2002`!
+    if (!(raw check_2002("define { i32 } @npk.neg.helper(ptr %p) {\nentry:\n  store i8 1, ptr %p\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.helper(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 68i32; }
+
+    // 5. `A5-2` Exact `v_game_state` ABI struct layout sizing (`{ i8, [160 x i8], i16 }` -> 164 B, never 64 B!)
+    string:big_raw = "%\"npk.neg.BigState\" = type { i8, [160 x i8], i16 }\ndefine { i32 } @npk.neg.helper(ptr %p0) {\nentry:\n  %idx = load i8, ptr %p0\n  %z = zext i8 %idx to i64\n  %p = getelementptr inbounds nuw %\"npk.neg.BigState\", ptr %p0, i32 0, i32 1\n  %e = getelementptr [160 x i8], ptr %p, i64 0, i64 %z\n  store i8 42, ptr %e\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.helper(ptr %s)\n  ret { i32 } zeroinitializer\n}\n";
+    string:big_opt = "define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %idx = load i8, ptr %s\n  %z = zext i8 %idx to i64\n  %p = getelementptr i8, ptr %s, i64 1\n  %e = getelementptr [160 x i8], ptr %p, i64 0, i64 %z\n  store i8 42, ptr %e\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:big_res = raw compile_ll_with_raw_to_sm83(big_opt, big_raw, base_toml, "neg.npk", "neg.asm");
+    if (!big_res.ok) { exit 32i32; }
+    if ((raw find_sub_from(big_res.asm_text, "v_game_state::\n    ds 164\n", 0i64)) < 0i64) { exit 33i32; }
+
+    // Unbounded dynamic pointer offset on `v_game_state` with no struct definition MUST fail with `2002`
+    if (!(raw check_2002("define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %idx = load i8, ptr %s\n  %z = zext i8 %idx to i64\n  %e = getelementptr i8, ptr %s, i64 %z\n  store i8 1, ptr %e\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 34i32; }
+
+    // `C5` end-to-end compile check: global `@f_x` + function `@f` with local `%ux` emit distinct symbols (`v_f_ux` vs `v_f_Lux`)
+    string:c5_ir = "@f_x = global i8 0\n%GameState = type { i8 }\ndefine { i8, i32 } @f(i8 %a) {\nentry:\n  %ux = alloca i8\n  store i8 %a, ptr %ux\n  %lv = load i8, ptr %ux\n  store i8 %lv, ptr @f_x\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %lv, 0\n  ret { i8, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %c = call { i8, i32 } @f(i8 %v)\n  %e = extractvalue { i8, i32 } %c, 0\n  store i8 %e, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:c5_res = raw compile_ll_to_sm83(c5_ir, base_toml, "neg.npk", "neg.asm");
+    if (!c5_res.ok) { exit 69i32; }
+    if ((raw find_sub_from(c5_res.asm_text, "v_f_ux:", 0i64)) < 0i64) { exit 70i32; }
+    if ((raw find_sub_from(c5_res.asm_text, "v_f_Lux:", 0i64)) < 0i64) { exit 71i32; }
+
+    // 6. `C2` & `A10` SRAM + per-mapper `rom_banks` manifest limits & out-of-range / MBC1-hole `romx_b<K>` rejection
+    CartManifest:bad_sram2 = raw parse_cart_manifest("[package]\nname = \"x\"\nentry = \"x.npk\"\n[cartridge]\ntitle = \"X\"\nmbc = \"mbc5\"\nrom_banks = 4\nsram_banks = 2\n");
+    if (bad_sram2.ok) { exit 35i32; }
+    CartManifest:bad_mbc1_8 = raw parse_cart_manifest("[package]\nname = \"x\"\nentry = \"x.npk\"\n[cartridge]\ntitle = \"X\"\nmbc = \"mbc1\"\nrom_banks = 4\nsram_banks = 8\n");
+    if (bad_mbc1_8.ok) { exit 36i32; }
+    CartManifest:ok_sram8 = raw parse_cart_manifest("[package]\nname = \"x\"\nentry = \"x.npk\"\n[cartridge]\ntitle = \"X\"\nmbc = \"mbc5\"\nrom_banks = 4\nsram_banks = 8\n");
+    CartManifest:ok_sram16 = raw parse_cart_manifest("[package]\nname = \"x\"\nentry = \"x.npk\"\n[cartridge]\ntitle = \"X\"\nmbc = \"mbc5\"\nrom_banks = 4\nsram_banks = 16\n");
+    if ((!ok_sram8.ok) || (!ok_sram16.ok)) { exit 37i32; }
+    if ((raw sram_size_header_code(0i32)) != 0i32)  { exit 38i32; }
+    if ((raw sram_size_header_code(1i32)) != 2i32)  { exit 39i32; }
+    if ((raw sram_size_header_code(4i32)) != 3i32)  { exit 40i32; }
+    if ((raw sram_size_header_code(8i32)) != 5i32)  { exit 41i32; }
+    if ((raw sram_size_header_code(16i32)) != 4i32) { exit 42i32; }
+
+    if ((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"rom_only\"\nrom_banks=4\n")).ok) { exit 72i32; }
+    if ((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"mbc1\"\nrom_banks=256\n")).ok) { exit 73i32; }
+    if ((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"mbc1\"\nrom_banks=64\nsram_banks=4\n")).ok) { exit 74i32; }
+    if ((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"mbc3\"\nrom_banks=256\n")).ok) { exit 75i32; }
+    if ((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"mbc5\"\nrom_banks=1024\n")).ok) { exit 76i32; }
+    if (!((raw parse_cart_manifest("[package]\nname=\"x\"\nentry=\"x.npk\"\n[cartridge]\ntitle=\"X\"\nmbc=\"mbc5\"\nrom_banks=512\n")).ok)) { exit 77i32; }
+
+    string:mbc5_4_toml = "[package]\nname = \"neg_ir\"\nentry = \"neg.npk\"\n[cartridge]\ntitle = \"NEG B5\"\nmbc = \"mbc5\"\nrom_banks = 4\n";
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.romx_b10_far() {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.romx_b10_far()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 78i32; }
+
+    string:mbc1_64_toml = "[package]\nname = \"neg_ir\"\nentry = \"neg.npk\"\n[cartridge]\ntitle = \"NEG B1\"\nmbc = \"mbc1\"\nrom_banks = 64\n";
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.romx_b32_hole() {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.romx_b32_hole()\n  ret { i32 } zeroinitializer\n}\n", mbc1_64_toml))) { exit 79i32; }
+
+    // 7. Round-4 `A1`..`A6`, `C1`..`C4` regressions:
+    // R4-A1: Loop header where BOTH branches reach latch (non-exiting `i32` counter) or extra header predecessor MUST fail `2002`,
+    //        while inverted `br i1 %done, label %exit, label %body` (true exits, false reaches latch) MUST pass!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ %n, %latch ]\n  %c = icmp slt i32 %i, 10\n  br i1 %c, label %a, label %b\na:\n  store i8 1, ptr %s\n  br label %latch\nb:\n  store i8 2, ptr %s\n  br label %latch\nlatch:\n  %n = add i32 %i, 1\n  br label %hdr\n}\n", base_toml))) { exit 100i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %k = icmp eq i8 %v, 0\n  br i1 %k, label %hdr, label %side\nside:\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ 50000, %side ], [ %n, %latch ]\n  %c = icmp slt i32 %i, 10\n  br i1 %c, label %latch, label %exit\nlatch:\n  %n = add i32 %i, 1\n  br label %hdr\nexit:\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 101i32; }
+
+    string:r4_inv_loop = "%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ %n, %latch ]\n  %done = icmp sge i32 %i, 16\n  br i1 %done, label %exit, label %body\nbody:\n  %t = trunc i32 %i to i8\n  store i8 %t, ptr %s\n  br label %latch\nlatch:\n  %n = add i32 %i, 1\n  br label %hdr\nexit:\n  ret { i32 } zeroinitializer\n}\n";
+    if (!((raw compile_ll_to_sm83(r4_inv_loop, base_toml, "neg.npk", "neg.asm")).ok)) { exit 102i32; }
+
+    // R4-A2: Non-zero or unproven error-status write/return/extract & live `with.overflow` bit extract MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.err_fn() {\nentry:\n  %t = insertvalue { i8, i32 } zeroinitializer, i32 5, 1\n  ret { i8, i32 } %t\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.err_fn()\n  %e = extractvalue { i8, i32 } %c, 1\n  %b = trunc i32 %e to i8\n  store i8 %b, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 103i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.lit_err() {\nentry:\n  ret { i8, i32 } { i8 1, i32 7 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.lit_err()\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 104i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  ret { i32 } { i32 9 }\n}\n", base_toml))) { exit 105i32; }
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %ov = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %v, i8 10)\n  %fl = extractvalue { i8, i1 } %ov, 1\n  %z = zext i1 %fl to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 106i32; }
+
+    // R4-A3: Constant tuple `{ i1 true, i32 0 }` MUST parse as `1` (`$01`, never `0`), while multi-field struct values MUST fail `2002`!
+    string:r4_bool_tup = "%GameState = type { i8 }\ndefine { i1, i32 } @npk.neg.ret_true() {\nentry:\n  ret { i1, i32 } { i1 true, i32 0 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i1, i32 } @npk.neg.ret_true()\n  %b = extractvalue { i1, i32 } %c, 0\n  %z = zext i1 %b to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:r4_bt_res = raw compile_ll_to_sm83(r4_bool_tup, base_toml, "neg.npk", "neg.asm");
+    string:rt_lbl = string_concat(raw mangle_fn_sym("@npk.neg.ret_true"), ":");
+    int64:rt_pos = raw find_sub_from(r4_bt_res.asm_text, rt_lbl, 0i64);
+    int64:rt_end = -1i64;
+    if (rt_pos >= 0i64) { rt_end = raw find_sub_from(r4_bt_res.asm_text, "\n    ret\n", rt_pos); }
+    int64:rt_ld1 = -1i64;
+    if ((rt_pos >= 0i64) && (rt_end > rt_pos)) {
+        rt_ld1 = raw find_sub_from(raw slice_safe(r4_bt_res.asm_text, rt_pos, rt_end), "ld a, $01", 0i64);
+    }
+    if ((!r4_bt_res.ok) || (rt_pos < 0i64) || (rt_end <= rt_pos) || (rt_ld1 < 0i64)) { exit 107i32; }
+
+    if (!(raw check_2002("%Pair = type { i8, i8 }\n%GameState = type { i8 }\ndefine { %Pair, i32 } @npk.neg.mk_pair() {\nentry:\n  ret { %Pair, i32 } { %Pair { i8 1, i8 2 }, i32 0 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { %Pair, i32 } @npk.neg.mk_pair()\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 108i32; }
+    if (!(raw check_2002("%Pair = type { i8, i8 }\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.take_pair(%Pair %p) {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i32 } @npk.neg.take_pair(%Pair zeroinitializer)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 109i32; }
+
+    // R4-A4: Multi-index `extractvalue` (`0, 0`), OOB index `2`, and non-numeric index MUST fail `2002`!
+    if (!(raw check_2002("%Wrap = type { i8 }\n%GameState = type { i8 }\ndefine { %Wrap, i32 } @npk.neg.w() {\nentry:\n  ret { %Wrap, i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { %Wrap, i32 } @npk.neg.w()\n  %x = extractvalue { %Wrap, i32 } %c, 0, 0\n  store i8 %x, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 110i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.bad_idx() {\nentry:\n  %t = insertvalue { i8, i32 } zeroinitializer, i8 1, 2\n  ret { i8, i32 } %t\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.bad_idx()\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 111i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.ok_fn() {\nentry:\n  ret { i8, i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.ok_fn()\n  %x = extractvalue { i8, i32 } %c, bogus\n  store i8 %x, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 112i32; }
+
+    // R4-A5 & C4: Non-zero mutable global initializers & `i1` / nested-array ROM constants MUST fail `2002`!
+    if (!(raw check_2002("@g_nz = global i8 5\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr @g_nz\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 113i32; }
+    if (!(raw check_2002("@g_arr_nz = global [2 x i8] [i8 0, i8 1]\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr @g_arr_nz\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 114i32; }
+    if (!(raw check_2002("@k_bools = private unnamed_addr constant [2 x i1] [i1 true, i1 false]\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %b = load i1, ptr @k_bools\n  %z = zext i1 %b to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 115i32; }
+    if (!(raw check_2002("@k_2d = private unnamed_addr constant [2 x [2 x i8]] [[2 x i8] [i8 1, i8 2], [2 x i8] [i8 3, i8 4]]\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr @k_2d\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 116i32; }
+
+    // R4-A6: Banked `ROMX, BANK[2]` constant read from same-bank `MainRoot` succeeds,
+    //        while reading from `ROM0`, another bank (`BANK[1]`), or escaping the pointer fails `2002`!
+    string:r4_bconst_ok = "@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.romx_b2_read(i8 %i) {\nentry:\n  %m = and i8 %i, 1\n  %z = zext i8 %m to i64\n  %p = getelementptr [2 x i8], ptr @npk.neg.romx_b2_lut, i64 0, i64 %z\n  %v = load i8, ptr %p\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %v, 0\n  ret { i8, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %k = load i8, ptr %s\n  %c = call { i8, i32 } @npk.neg.romx_b2_read(i8 %k)\n  %v = extractvalue { i8, i32 } %c, 0\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    if (!((raw compile_ll_to_sm83(r4_bconst_ok, mbc5_4_toml, "neg.npk", "neg.asm")).ok)) { exit 117i32; }
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr @npk.neg.romx_b2_lut\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 118i32; }
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.romx_b1_wrong() {\nentry:\n  %v = load i8, ptr @npk.neg.romx_b2_lut\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %v, 0\n  ret { i8, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.romx_b1_wrong()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 119i32; }
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.rom0_deref(ptr %p) {\nentry:\n  %v = load i8, ptr %p\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %v, 0\n  ret { i8, i32 } %r\n}\ndefine { i8, i32 } @npk.neg.romx_b2_escape() {\nentry:\n  %c = call { i8, i32 } @npk.neg.rom0_deref(ptr @npk.neg.romx_b2_lut)\n  ret { i8, i32 } %c\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.romx_b2_escape()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 120i32; }
+
+    // R4-C1: `> 12`-deep (`15`-deep) helper chain declared in reverse caller-before-callee order propagating `i32` intervals MUST pass!
+    string:r4_deep_ir = "%GameState = type { i8 }\n";
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %z = zext i8 %v to i32\n  %c = call { i8, i32 } @npk.neg.d1(i32 %z)\n  %r = extractvalue { i8, i32 } %c, 0\n  store i8 %r, ptr %s\n  ret { i32 } zeroinitializer\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d1(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d2(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d2(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d3(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d3(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d4(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d4(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d5(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d5(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d6(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d6(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d7(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d7(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d8(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d8(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d9(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d9(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d10(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d10(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d11(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d11(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d12(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d12(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d13(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d13(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d14(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d14(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  %c = call { i8, i32 } @npk.neg.d15(i32 %y)\n  ret { i8, i32 } %c\n}\n");
+    r4_deep_ir = string_concat(r4_deep_ir, "define { i8, i32 } @npk.neg.d15(i32 %x) {\nentry:\n  %ok = icmp slt i32 %x, 500\n  %t = trunc i32 %x to i8\n  %s = select i1 %ok, i8 %t, i8 0\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %s, 0\n  ret { i8, i32 } %r\n}\n");
+    if (!((raw compile_ll_to_sm83(r4_deep_ir, base_toml, "neg.npk", "neg.asm")).ok)) { exit 121i32; }
+
+    // R4-C2: `dereferenceable(4)` / `captures(none)` parameter attributes parse cleanly (with zero `v_scratch_fallback` emitted),
+    //        while `byval(...)` and unbound SSA `%ghost` references fail closed with `2002`!
+    string:r4_attr_ir = "%GameState = type { i8, i8, i8, i8 }\ndefine { i32 } @npk.neg.attr_h(ptr noundef nonnull align 4 dereferenceable(4) captures(none) %p) {\nentry:\n  store i8 7, ptr %p\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr noundef nonnull dereferenceable(4) %s) {\nentry:\n  %gp = getelementptr %GameState, ptr %s, i32 0, i32 0\n  %c = call { i32 } @npk.neg.attr_h(ptr noundef nonnull dereferenceable(4) %gp)\n  ret { i32 } zeroinitializer\n}\n";
+    CoreCompileOutput:r4_attr_res = raw compile_ll_to_sm83(r4_attr_ir, base_toml, "neg.npk", "neg.asm");
+    if ((!r4_attr_res.ok) || ((raw find_sub_from(r4_attr_res.asm_text, "v_scratch_fallback", 0i64)) >= 0i64)) { exit 122i32; }
+    if (!(raw check_2002("%GameState = type { i16 }\ndefine { i32 } @npk.neg.byval_h(ptr byval(i16) %p) {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i32 } @npk.neg.byval_h(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 123i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %x = add i8 %ghost_unbound, 1\n  store i8 %x, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 124i32; }
+
+    // 8. Round-5 `A1`, `A2`, `A4`, `A5`, `B1` (`HBlankToken`) regressions:
+    // R5-A1: Direct call to a cartridge entry hook MUST fail `2002`!
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_init(ptr %lcd, ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.on_update(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 130i32; }
+
+    // R5-A2: Function whose entry block unconditionally calls `@npk_trap` MUST fail `2002`!
+    if (!(raw check_2002("declare void @npk_trap(i32)\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  call void @npk_trap(i32 1)\n  unreachable\n}\n", base_toml))) { exit 131i32; }
+
+    // R5-A4: Passing a banked-constant pointer even to a same-bank helper OR `ptrtoint` of one MUST fail `2002`!
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.romx_b2_helper(ptr %p) {\nentry:\n  %v = load i8, ptr %p\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %v, 0\n  ret { i8, i32 } %r\n}\ndefine { i8, i32 } @npk.neg.romx_b2_caller() {\nentry:\n  %c = call { i8, i32 } @npk.neg.romx_b2_helper(ptr @npk.neg.romx_b2_lut)\n  ret { i8, i32 } %c\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.romx_b2_caller()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 132i32; }
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.romx_b2_p2i() {\nentry:\n  %x = ptrtoint ptr @npk.neg.romx_b2_lut to i16\n  %t = trunc i16 %x to i8\n  %r = insertvalue { i8, i32 } zeroinitializer, i8 %t, 0\n  ret { i8, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.romx_b2_p2i()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 133i32; }
+
+    // R5-A5: Dynamic GEP index narrower than 16 bits (`i8`) MUST fail `2002`!
+    if (!(raw check_2002("@k_lut = private unnamed_addr constant [4 x i8] [i8 1, i8 2, i8 3, i8 4]\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %i = load i8, ptr %s\n  %p = getelementptr [4 x i8], ptr @k_lut, i64 0, i8 %i\n  %v = load i8, ptr %p\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 134i32; }
+
+    // R5-B1: `uint8`-backed `HBlankToken` return & store MUST compile cleanly!
+    string:r5_hb_ok = "%HBlankToken = type { i8 }\n%GameState = type { i8 }\ndefine { %HBlankToken, i32 } @npk.neg.mk_hb() {\nentry:\n  ret { %HBlankToken, i32 } { %HBlankToken { i8 80 }, i32 0 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { %HBlankToken, i32 } @npk.neg.mk_hb()\n  %t = extractvalue { %HBlankToken, i32 } %c, 0\n  store %HBlankToken %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    if (!((raw compile_ll_to_sm83(r5_hb_ok, base_toml, "neg.npk", "neg.asm")).ok)) { exit 135i32; }
+
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 84i32; },
+        (IntOverflow)       { exit 83i32; },
+        (DivByZero)         { exit 86i32; },
+        (DivOverflow)       { exit 87i32; },
+        (ShiftRange)        { exit 85i32; },
+        (LimitViolated)     { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 97i32; },
+        (MachineFault)      { exit 98i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 94i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,70 @@
+// sim.npk — Cycle-Budgeted Native Host DMG Hardware State Simulator (Track G, WP-22)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+
+mod:sim;
+
+use "../src/contracts/dmg_hw.npk".*;
+pub use "../src/contracts/dmg_hw.npk".{DmgSimState, sim_new};
+
+pub struct:SimVBlankScope = {
+    hidden VBlankToken:tok;
+};
+
+pub struct:HostFuzzRng = {
+    uint64:state;
+};
+
+pub func:sim_begin_vblank = SimVBlankScope() never fails {
+    pass SimVBlankScope{ tok: raw begin_vblank_scope() };
+};
+
+pub func:sim_vblank_tcycles_remaining = int32(SimVBlankScope->:sv) never fails {
+    pass (raw vblank_tcycles_remaining(@((<-sv).tok)));
+};
+
+pub func:sim_oam_dma_flush = bool(SimVBlankScope->:sv, DmgSimState->:s) never fails {
+    pass (raw oam_dma_flush(@((<-sv).tok), s));
+};
+
+pub func:sim_write_hud_span = bool(
+    SimVBlankScope->:sv,
+    DmgSimState->:s,
+    int32:row,
+    int32:col,
+    int32:span
+) never fails {
+    if ((row < 0i32) || (row >= 18i32)) { pass false; }
+    if ((col < 0i32) || (col >= 20i32)) { pass false; }
+    if ((span < 0i32) || (span > 20i32)) { pass false; }
+    pass (raw ppu_write_hud_span(@((<-sv).tok), s, row, col, span));
+};
+
+pub func:sim_load_wave_safe = NIL(DmgSimState->:s, fixed uint8[16]:samples) never fails {
+    drop apu_load_wave_safe(s, samples);
+    pass NIL;
+};
+
+pub func:sim_audio_silence = NIL(DmgSimState->:s) never fails {
+    drop audio_silence_all(s);
+    pass NIL;
+};
+
+pub func:sim_restore_sprite_palettes = NIL(DmgSimState->:s) never fails {
+    drop ppu_restore_sprite_palettes(s);
+    pass NIL;
+};
+
+pub func:fuzz_rng_new = HostFuzzRng(uint64:seed) never fails {
+    uint64:s = seed;
+    if (s == 0u64) { s = 123456789123456789u64; }
+    pass HostFuzzRng{ state: s };
+};
+
+pub func:fuzz_next_joypad = uint8(HostFuzzRng->:rng) never fails {
+    uint64:x = rng.state;
+    x = x ^ (x << 13u64);
+    x = x ^ (x >> 7u64);
+    x = x ^ (x << 17u64);
+    (<-rng).state = x;
+    pass ((x & 255u64) =>! uint8);
+};

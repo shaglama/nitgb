@@ -1,0 +1,20 @@
+// cart.npk — Cartridge Header Metadata & Explicit MBC ROMX Bank Descriptors (Track B, WP-11)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+
+mod:cart;
+
+pub Rules<uint16>:r_valid_rom_bank = { $ <= 511u16 };
+
+pub struct:CartConfig = {
+    uint8:mapper_code; // $00 ROM_ONLY, $01 MBC1, $11 MBC3, $19 MBC5
+    uint16:rom_banks;  // 2..512
+    uint8:sram_banks;  // 0..16
+};
+
+pub func:cart_rom_only_32k = CartConfig() never fails {
+    pass CartConfig{ mapper_code: 0u8, rom_banks: 2u16, sram_banks: 0u8 };
+};
+
+pub func:cart_mbc5_64k = CartConfig() never fails {
+    pass CartConfig{ mapper_code: 25u8, rom_banks: 4u16, sram_banks: 0u8 };
+};

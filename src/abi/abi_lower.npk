@@ -1,0 +1,101 @@
+// abi_lower.npk — `NitGbABI v1` Parameter/Return Register & Static-Slot Binding Table (Track D, WP-20)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:abi_lower;
+
+use "../contracts/abi_nitgb.npk".*;
+use "../ir/ll_reader.npk".*;
+use "./frame_alloc.npk".*;
+
+pub struct:ParamAbiEntry = {
+    string:param_ssa;
+    string:frame_sym;
+    int32:byte_size;
+    AbiLoc:loc;       // `FoldedRootState`, `RegA`, `RegE`, `RegD`, `RegBC`, `RegDE`, or `StaticSlot`
+};
+
+pub struct:FnAbiSig = {
+    string:llvm_name;
+    string:asm_fn_sym;
+    int32:ret_bytes;  // 0 = void, 1 = RegA (`i8`/`bool`), 2 = RegHL (`i16`/`ptr`)
+    List<ParamAbiEntry>:params;
+};
+
+pub func:build_module_abi = List<FnAbiSig>(LlModule:m, FramePlan:fp) never fails {
+    List<FnAbiSig>:sigs = raw list_init::<FnAbiSig>(m.fns.count + 1i64);
+    int64:fi = 0i64;
+    while (fi < m.fns.count) decreases (m.fns.count - fi) {
+        List<ParamAbiEntry>:pent = raw list_init::<ParamAbiEntry>(m.fns[fi].params.count + 1i64);
+        int32:non_folded_idx = 0i32;
+        bool:used_a  = false;
+        bool:used_bc = false;
+        bool:used_d  = false;
+        bool:used_e  = false;
+
+        int64:pi = 0i64;
+        while (pi < m.fns[fi].params.count) decreases (m.fns[fi].params.count - pi) {
+            string:pnm = string_concat(m.fns[fi].params[pi].name, "");
+            SlotBinding:sb = raw lookup_slot_binding(fp.fn_frames[fi], pnm);
+            int32:clamped_sz = sb.byte_size;
+            if (clamped_sz < 0i32) { clamped_sz = 0i32; }
+            if (clamped_sz > 8192i32) { clamped_sz = 8192i32; }
+            AbiLoc:loc = raw classify_param(non_folded_idx, clamped_sz, sb.is_folded_state);
+            if (!sb.is_folded_state) {
+                non_folded_idx = non_folded_idx + 1i32;
+                // Guard against mixed-width register overlap (e.g. param 0 = u16 in `DE`, param 1 = u8 wanting `E`)!
+                if (loc == AbiLoc.RegA) {
+                    if (used_a) { loc = AbiLoc.StaticSlot; } else { used_a = true; }
+                } else { if (loc == AbiLoc.RegE) {
+                    if (used_e) {
+                        if (!used_a) { loc = AbiLoc.RegA; used_a = true; } else { loc = AbiLoc.StaticSlot; }
+                    } else { used_e = true; }
+                } else { if (loc == AbiLoc.RegD) {
+                    if (used_d) {
+                        if (!used_a) { loc = AbiLoc.RegA; used_a = true; } else { loc = AbiLoc.StaticSlot; }
+                    } else { used_d = true; }
+                } else { if (loc == AbiLoc.RegDE) {
+                    if (used_d || used_e) {
+                        if (!used_bc) { loc = AbiLoc.RegBC; used_bc = true; } else { loc = AbiLoc.StaticSlot; }
+                    } else { used_d = true; used_e = true; }
+                } else { if (loc == AbiLoc.RegBC) {
+                    if (used_bc) { loc = AbiLoc.StaticSlot; } else { used_bc = true; }
+                } else {
+                    loc = AbiLoc.StaticSlot;
+                }}}}}
+            }
+            drop list_push(@pent, ParamAbiEntry{
+                param_ssa: move(pnm),
+                frame_sym: string_concat(sb.asm_sym, ""),
+                byte_size: sb.byte_size,
+                loc: loc
+            });
+            pi = pi + 1i64;
+        }
+
+        int32:rbytes = 0i32;
+        if (m.fns[fi].ret_bits > 0i32) {
+            if (m.fns[fi].ret_bits <= 8i32) { rbytes = 1i32; }
+            else { rbytes = 2i32; }
+        }
+
+        drop list_push(@sigs, FnAbiSig{
+            llvm_name: string_concat(m.fns[fi].llvm_name, ""),
+            asm_fn_sym: string_concat(fp.fn_frames[fi].asm_fn_sym, ""),
+            ret_bytes: rbytes,
+            params: move(pent)
+        });
+        fi = fi + 1i64;
+    }
+    pass sigs;
+};
+
+pub func:lookup_fn_abi = int32(List<FnAbiSig>:sigs, string:llvm_name) never fails {
+    int64:i = 0i64;
+    while (i < sigs.count) decreases (sigs.count - i) {
+        if (string_equals(sigs[i].llvm_name, llvm_name)) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};

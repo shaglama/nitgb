@@ -1,0 +1,36 @@
+// timer.npk — DMG Hardware Timer (`rTIMA`/`rTMA`/`rTAC`) & Divider Helpers (Track B, WP-09)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+
+mod:timer;
+
+use "./hw.npk".*;
+
+pub enum:TacClock = {
+    Hz4096;   // $04 (1024 T-cycles/tick)
+    Hz262144; // $05 (16 T-cycles/tick)
+    Hz65536;  // $06 (64 T-cycles/tick)
+    Hz16384;  // $07 (256 T-cycles/tick)
+};
+
+pub func:timer_configure = NIL(TacClock:clk, uint8:modulo) never fails {
+    uint8:tac = 4u8;
+    pick (clk) {
+        (TacClock.Hz4096)   { tac = 4u8; },
+        (TacClock.Hz262144) { tac = 5u8; },
+        (TacClock.Hz65536)  { tac = 6u8; },
+        (TacClock.Hz16384)  { tac = 7u8; }
+    }
+    drop nitgb_hw_mmio_write(R_TMA, modulo);
+    drop nitgb_hw_mmio_write(R_TIMA, modulo);
+    drop nitgb_hw_mmio_write(R_TAC, tac);
+    pass NIL;
+};
+
+pub func:timer_stop = NIL() never fails {
+    drop nitgb_hw_mmio_write(R_TAC, 0u8);
+    pass NIL;
+};
+
+pub func:timer_read_div = uint8() never fails {
+    pass (raw nitgb_hw_mmio_read(R_DIV));
+};

@@ -1,0 +1,98 @@
+// abi_nitgb.npk — Frozen Phase-0 `NitGbABI v1` Register Calling Convention,
+// HRAM/WRAM0 Static-Stack Overlay Budget, and Banked MBC Trampoline Contracts.
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+// Made with Gemini 4 Carbon
+
+mod:abi_nitgb;
+
+// Physical argument / return locations in NitGbABI v1
+pub enum:AbiLoc = {
+    RegA = 0;
+    RegE = 1;
+    RegD = 2;
+    RegDE = 3;
+    RegBC = 4;
+    RegHL = 5;
+    RegHLDE = 6;
+    StaticSlot = 7;
+    SretPtrDE = 8;
+    FoldedRootState = 9;
+    ElidedStatusZero = 10;
+};
+
+pub Rules<int32>:r_type_bytes = { $ >= 0i32, $ <= 8192i32 };
+pub Rules<int32>:r_hram_bytes = { $ >= 0i32, $ <= 127i32 };
+pub Rules<int32>:r_wram_bytes = { $ >= 0i32, $ <= 8192i32 };
+
+// HRAM layout ($FF80..$FFFE = 127 bytes):
+//   $FF80..$FF89 (10B) : HRAM OAM DMA routine (`LOAD "HRAM_OamDma", HRAM[$FF80]`)
+//   $FF8A..$FF8D (4B)  : Runtime state (`h_cur_rom_bank`, `h_bcall_arg_a`, `h_bcall_ret_a`, `h_vblank_done`)
+//   $FF8E..$FFFE (113B): Disjoint per-root hot static-frame scratch pools (`10 + 4 + 113 = 127` B)!
+pub fixed int32:HRAM_SCRATCH_CAP = 113i32;
+pub fixed int32:WRAM0_DMG_CAP    = 8192i32; // `--dmg` flat WRAM0 $C000..$DFFF
+
+// Classify a single parameter under NitGbABI v1
+pub func:classify_param = AbiLoc(
+    int32:arg_ord,
+    limit<r_type_bytes> int32:byte_width,
+    bool:is_singleton_state_ptr
+) never fails {
+    if (is_singleton_state_ptr) {
+        // Singleton `GameState->` folds constant GEPs directly to `[v_game_state + K]`!
+        pass AbiLoc.FoldedRootState;
+    }
+    if (byte_width == 1i32) {
+        if (arg_ord == 0i32) { pass AbiLoc.RegA; }
+        if (arg_ord == 1i32) { pass AbiLoc.RegE; }
+        if (arg_ord == 2i32) { pass AbiLoc.RegD; }
+        pass AbiLoc.StaticSlot;
+    }
+    if (byte_width == 2i32) {
+        if (arg_ord == 0i32) { pass AbiLoc.RegDE; }
+        if (arg_ord == 1i32) { pass AbiLoc.RegBC; }
+        pass AbiLoc.StaticSlot;
+    }
+    if (byte_width > 4i32) {
+        if (arg_ord == 0i32) { pass AbiLoc.SretPtrDE; }
+        pass AbiLoc.StaticSlot;
+    }
+    pass AbiLoc.StaticSlot;
+};
+
+// Classify a return value under NitGbABI v1 (stripping `{ RetTy, i32 }` status word on `never fails`!)
+pub func:classify_return = AbiLoc(
+    limit<r_type_bytes> int32:payload_bytes,
+    bool:is_status_word_of_never_fails
+) never fails {
+    if (is_status_word_of_never_fails) {
+        pass AbiLoc.ElidedStatusZero;
+    }
+    if (payload_bytes == 0i32) { pass AbiLoc.ElidedStatusZero; }
+    if (payload_bytes == 1i32) { pass AbiLoc.RegA; }
+    if (payload_bytes == 2i32) { pass AbiLoc.RegHL; }
+    if (payload_bytes <= 4i32) { pass AbiLoc.RegHLDE; }
+    pass AbiLoc.SretPtrDE;
+};
+
+// Decides whether a call requires the 28-byte `ROM0` `f_nitgb_bcall` MBC trampoline
+pub func:needs_bank_trampoline = bool(
+    bool:tiny_32k_mode,
+    int32:caller_bank,
+    int32:callee_bank
+) never fails {
+    if (tiny_32k_mode) { pass false; }
+    if (callee_bank == 0i32) { pass false; } // ROM0 ($0000..$3FFF) is always mapped!
+    pass (caller_bank != callee_bank);
+};
+
+// Validates disjoint 5-root HRAM hot scratch allocation fits inside $FF8E..$FFFE (113 bytes)
+pub func:hram_roots_fit = bool(
+    limit<r_hram_bytes> int32:main_hram,
+    limit<r_hram_bytes> int32:vblank_hram,
+    limit<r_hram_bytes> int32:stat_hram,
+    limit<r_hram_bytes> int32:timer_hram,
+    limit<r_hram_bytes> int32:serial_hram
+) never fails {
+    int32:sum = main_hram + vblank_hram + stat_hram + timer_hram + serial_hram;
+    pass (sum <= HRAM_SCRATCH_CAP);
+};

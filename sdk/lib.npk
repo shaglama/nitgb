@@ -1,0 +1,15 @@
+// lib.npk — Unified `libnitgb` Barrel Export for Pure-Nitpick DMG Cartridges (Track B, WP-11)
+// Part of libnitgb (Pure-Nitpick DMG Game Boy SDK)
+
+mod:lib;
+
+pub use "./hw.npk".*;
+pub use "./ppu.npk".*;
+pub use "./oam.npk".*;
+pub use "./apu.npk".*;
+pub use "./joypad.npk".*;
+pub use "./timer.npk".*;
+pub use "./bcd.npk".*;
+pub use "./gfx.npk".*;
+pub use "./font8x8.npk".*;
+pub use "./cart.npk".*;

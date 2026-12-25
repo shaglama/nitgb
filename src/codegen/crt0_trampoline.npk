@@ -1,0 +1,440 @@
+// crt0_trampoline.npk — DMG-01 Vectors, Zero-Logo Header, Inline RAM-Clear Boot, `$FF80` DMA & `f_nitgb_bcall` (Track E, WP-32)
+// Enforces DMG-01 boot, vector, and zero-logo ROM invariants:
+//   1. Occupies every single byte of `$0000..$0067` (`104/104` B) so floating `ROM0` sections can never land on vectors.
+//   2. Ships ZERO Nintendo logo bytes (`ds 48, $00` at `$0104..$0133`).
+//   3. Under `di`, zeroes ALL `$C000..$DFFF` (`$2000` B) and `$FF8A..$FFFE` (`117` B) inline strictly BEFORE
+//      `ld sp, v_stack_top` and before the first `call` or `push`.
+//   4. Includes `ASSERT (h_oam_dma_end - h_oam_dma) <= 10` inside `LOAD "HRAM_OamDma", HRAM[$FF80] ... ENDL`.
+//   5. Latches and restores both `$2000` (bits 7..0) and `$3000` (bit 8) on 9-bit `MBC5` cartridges (and `$4000` upper
+//      bits on `>32`-bank `MBC1` cartridges) inside `f_nitgb_bcall`.
+
+mod:crt0_trampoline;
+
+use "../core/pool.npk".*;
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../core/manifest.npk".*;
+use "../contracts/sm83_ir.npk".*;
+use "./sm83_mir.npk".*;
+
+pub func:expand_to_pair_mask = uint8(uint8:clob) never fails {
+    uint8:m = 0u8;
+    if ((clob & PAIR_AF) != 0u8) { m = m | PAIR_AF; }
+    if ((clob & PAIR_BC) != 0u8) { m = m | PAIR_BC; }
+    if ((clob & PAIR_DE) != 0u8) { m = m | PAIR_DE; }
+    if ((clob & PAIR_HL) != 0u8) { m = m | PAIR_HL; }
+    pass m;
+};
+
+pub func:build_isr_wrapper_fn = Sm83Fn(
+    RootKind:rk,
+    string:vec_hex,
+    string:wrapper_sym,
+    string:sec_name,
+    Sm83Fn:target_fn,
+    uint8:transitive_clob,
+    bool:inline_single_bb_leaf,
+    bool:sets_vblank_done,
+    string:npk_file
+) never fails {
+    List<Sm83Item>:items = raw list_init::<Sm83Item>(24i64);
+    drop mir_emit_label(@items, wrapper_sym, true, 1i32, 1i32);
+
+    uint8:clob = transitive_clob;
+    if (sets_vblank_done) {
+        clob = clob | CLOB_A;
+    }
+    uint8:pmask = raw expand_to_pair_mask(clob);
+
+    if ((pmask & PAIR_AF) != 0u8) { drop mir_emit_push(@items, "af", PAIR_AF, 1i32, 1i32); }
+    if ((pmask & PAIR_BC) != 0u8) { drop mir_emit_push(@items, "bc", PAIR_BC, 1i32, 1i32); }
+    if ((pmask & PAIR_DE) != 0u8) { drop mir_emit_push(@items, "de", PAIR_DE, 1i32, 1i32); }
+    if ((pmask & PAIR_HL) != 0u8) { drop mir_emit_push(@items, "hl", PAIR_HL, 1i32, 1i32); }
+
+    if (inline_single_bb_leaf) {
+        int64:i = 0i64;
+        while (i < target_fn.items.count) decreases (target_fn.items.count - i) {
+            if ((target_fn.items[i].kind == Sm83ItemKind.Label) && (raw str_starts(target_fn.items[i].text, ".l_whb_"))) {
+                drop mir_emit_label(@items, target_fn.items[i].text, false, target_fn.items[i].dbg_line, target_fn.items[i].dbg_col);
+            }
+            if (target_fn.items[i].kind == Sm83ItemKind.Insn) {
+                if (!target_fn.items[i].is_ret) {
+                    drop list_push(@items, Sm83Item{
+                        kind: Sm83ItemKind.Insn,
+                        text: string_concat(target_fn.items[i].text, ""),
+                        global_export: false,
+                        byte_len: target_fn.items[i].byte_len,
+                        tcycles: target_fn.items[i].tcycles,
+                        clob_mask: target_fn.items[i].clob_mask,
+                        push_pair_mask: target_fn.items[i].push_pair_mask,
+                        pop_pair_mask: target_fn.items[i].pop_pair_mask,
+                        is_branch: target_fn.items[i].is_branch,
+                        is_rel_jr: target_fn.items[i].is_rel_jr,
+                        cond: target_fn.items[i].cond,
+                        target_label: string_concat(target_fn.items[i].target_label, ""),
+                        is_call: target_fn.items[i].is_call,
+                        callee_sym: string_concat(target_fn.items[i].callee_sym, ""),
+                        is_ret: false,
+                        is_reti: false,
+                        triggers_oam_dma: target_fn.items[i].triggers_oam_dma,
+                        dbg_line: target_fn.items[i].dbg_line,
+                        dbg_col: target_fn.items[i].dbg_col
+                    });
+                }
+            }
+            i = i + 1i64;
+        }
+    } else {
+        drop mir_emit_call(@items, target_fn.asm_fn_sym, transitive_clob, false, 1i32, 1i32);
+    }
+
+    if (sets_vblank_done) {
+        drop mir_emit_insn(@items, "ld a, $01", 2i32, 8i32, CLOB_A, 1i32, 1i32);
+        drop mir_emit_insn(@items, "ldh [h_vblank_done], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    }
+
+    if ((pmask & PAIR_HL) != 0u8) { drop mir_emit_pop(@items, "hl", PAIR_HL, 1i32, 1i32); }
+    if ((pmask & PAIR_DE) != 0u8) { drop mir_emit_pop(@items, "de", PAIR_DE, 1i32, 1i32); }
+    if ((pmask & PAIR_BC) != 0u8) { drop mir_emit_pop(@items, "bc", PAIR_BC, 1i32, 1i32); }
+    if ((pmask & PAIR_AF) != 0u8) { drop mir_emit_pop(@items, "af", PAIR_AF, 1i32, 1i32); }
+
+    drop mir_emit_ret(@items, true, 1i32, 1i32);
+
+    pass Sm83Fn{
+        llvm_name: string_concat("@isr.", wrapper_sym),
+        asm_fn_sym: string_concat(wrapper_sym, ""),
+        section_name: string_concat(sec_name, ""),
+        section_kind: "ROM0",
+        bank: 0i32,
+        root: rk,
+        is_isr_wrapper: true,
+        vector_hex: string_concat(vec_hex, ""),
+        npk_file: string_concat(npk_file, ""),
+        items: move(items)
+    };
+};
+
+func:emit_title_15_db = string(string:title) never fails {
+    fixed uint8[]:tb = string_bytes(title);
+    string:line = "    db ";
+    int64:i = 0i64;
+    while (i < 15i64) decreases (15i64 - i) {
+        int32:ch = 0i32;
+        if (i < tb.len) {
+            uint8:c = tb[i];
+            if ((c >= 97u8) && (c <= 122u8)) { c = c - 32u8; }
+            ch = c => int32;
+        }
+        if (i > 0i64) { line = string_concat(line, ", "); }
+        line = string_concat(line, raw hex_u8(ch));
+        i = i + 1i64;
+    }
+    pass line;
+};
+
+pub func:emit_crt0_and_runtime_asm = string(
+    CartManifest:cm,
+    string:sym_init,
+    string:sym_update,
+    string:isr_vblank_sym,
+    string:isr_stat_sym,
+    string:isr_timer_sym,
+    string:isr_serial_sym,
+    string:isr_joypad_sym,
+    bool:emit_bcall
+) never fails {
+    StrBuf:sb = raw strbuf_new(256i64);
+
+    // 1. Hardware `rst` & Interrupt Vector Table (`$0000..$0067` — every 8-byte slot filled completely!)
+    fixed string[8]:rst_addrs = ["$0000", "$0008", "$0010", "$0018", "$0020", "$0028", "$0030", "$0038"];
+    int64:ri = 0i64;
+    while (ri < 8i64) decreases (8i64 - ri) {
+        drop strbuf_line(@sb, string_concat("SECTION \"Vec_Rst", string_concat(int_to_string(ri * 8i64), string_concat("\", ROM0[", string_concat(rst_addrs[ri], "]")))));
+        drop strbuf_line(@sb, "    ret");
+        drop strbuf_line(@sb, "    ds 7, $00");
+        ri = ri + 1i64;
+    }
+    drop strbuf_line(@sb, "");
+
+    // `$0040` VBlank Vector (8 bytes `$0040..$0047`)
+    drop strbuf_line(@sb, "SECTION \"Vec_VBlank\", ROM0[$0040]");
+    if (isr_vblank_sym.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    jp ", isr_vblank_sym));
+        drop strbuf_line(@sb, "    ds 5, $00");
+    } else {
+        drop strbuf_line(@sb, "    push af");
+        drop strbuf_line(@sb, "    ld a, $01");
+        drop strbuf_line(@sb, "    ldh [h_vblank_done], a");
+        drop strbuf_line(@sb, "    pop af");
+        drop strbuf_line(@sb, "    reti");
+        drop strbuf_line(@sb, "    ds 1, $00");
+    }
+
+    // `$0048` STAT Vector (8 bytes `$0048..$004F`)
+    drop strbuf_line(@sb, "SECTION \"Vec_Stat\", ROM0[$0048]");
+    if (isr_stat_sym.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    jp ", isr_stat_sym));
+        drop strbuf_line(@sb, "    ds 5, $00");
+    } else {
+        drop strbuf_line(@sb, "    reti");
+        drop strbuf_line(@sb, "    ds 7, $00");
+    }
+
+    // `$0050` Timer Vector (8 bytes `$0050..$0057`)
+    drop strbuf_line(@sb, "SECTION \"Vec_Timer\", ROM0[$0050]");
+    if (isr_timer_sym.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    jp ", isr_timer_sym));
+        drop strbuf_line(@sb, "    ds 5, $00");
+    } else {
+        drop strbuf_line(@sb, "    reti");
+        drop strbuf_line(@sb, "    ds 7, $00");
+    }
+
+    // `$0058` Serial Vector (8 bytes `$0058..$005F`)
+    drop strbuf_line(@sb, "SECTION \"Vec_Serial\", ROM0[$0058]");
+    if (isr_serial_sym.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    jp ", isr_serial_sym));
+        drop strbuf_line(@sb, "    ds 5, $00");
+    } else {
+        drop strbuf_line(@sb, "    reti");
+        drop strbuf_line(@sb, "    ds 7, $00");
+    }
+
+    // `$0060` Joypad Vector (8 bytes `$0060..$0067`)
+    drop strbuf_line(@sb, "SECTION \"Vec_Joypad\", ROM0[$0060]");
+    if (isr_joypad_sym.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    jp ", isr_joypad_sym));
+        drop strbuf_line(@sb, "    ds 5, $00");
+    } else {
+        drop strbuf_line(@sb, "    reti");
+        drop strbuf_line(@sb, "    ds 7, $00");
+    }
+    drop strbuf_line(@sb, "");
+
+    // 2. 80-Byte DMG Cartridge Header at `ROM0[$0100]` (`ds 48, $00` zero-logo default)
+    int32:ctype = raw cart_type_byte_val(cm);
+    int32:rsize = raw rom_size_header_code(cm.rom_banks);
+    int32:ssize = raw sram_size_header_code(cm.sram_banks);
+
+    drop strbuf_line(@sb, "SECTION \"Cart_Header\", ROM0[$0100]");
+    drop strbuf_line(@sb, "    nop");
+    drop strbuf_line(@sb, "    jp f_nitgb_boot");
+    drop strbuf_line(@sb, "    ; $0104..$0133: 48 zero bytes (zero bundled Nintendo logo bytes; opt-in --boot-logo-file)");
+    drop strbuf_line(@sb, "    ds 48, $00");
+    drop strbuf_line(@sb, raw emit_title_15_db(cm.title));
+    drop strbuf_line(@sb, "    db $00, $00, $00, $00");
+    drop strbuf_line(@sb, string_concat("    db ", string_concat(raw hex_u8(ctype), string_concat(", ", string_concat(raw hex_u8(rsize), string_concat(", ", raw hex_u8(ssize)))))));
+    drop strbuf_line(@sb, "    db $01, $33, $00, $00, $00, $00");
+    drop strbuf_line(@sb, "");
+
+    // 3. `f_nitgb_boot` at `ROM0[$0150]` (Inline RAM clear strictly before `ld sp` / `call` / `push` before stack setup)
+    int32:ie_mask = 1i32;
+    if (isr_stat_sym.len > 0i64)   { ie_mask = ie_mask | 2i32; }
+    if (isr_timer_sym.len > 0i64)  { ie_mask = ie_mask | 4i32; }
+    if (isr_serial_sym.len > 0i64) { ie_mask = ie_mask | 8i32; }
+    if (isr_joypad_sym.len > 0i64) { ie_mask = ie_mask | 16i32; }
+
+    drop strbuf_line(@sb, "SECTION \"ROM0_Boot\", ROM0[$0150]");
+    drop strbuf_line(@sb, "f_nitgb_boot::");
+    drop strbuf_line(@sb, "    di");
+    drop strbuf_line(@sb, "    ; Inline zero-clear of all WRAM ($C000..$DFFF, $2000 B) before ld sp / call / push");
+    drop strbuf_line(@sb, "    ld hl, $C000");
+    drop strbuf_line(@sb, "    ld bc, $2000");
+    drop strbuf_line(@sb, ".l_boot_clr_wram:");
+    drop strbuf_line(@sb, "    xor a");
+    drop strbuf_line(@sb, "    ld [hl+], a");
+    drop strbuf_line(@sb, "    dec bc");
+    drop strbuf_line(@sb, "    ld a, b");
+    drop strbuf_line(@sb, "    or c");
+    drop strbuf_line(@sb, "    jr nz, .l_boot_clr_wram");
+    drop strbuf_line(@sb, "    ; Inline zero-clear of runtime HRAM ($FF8A..$FFFE, 117 B) before ld sp / call / push");
+    drop strbuf_line(@sb, "    ld hl, $FF8A");
+    drop strbuf_line(@sb, "    ld b, 117");
+    drop strbuf_line(@sb, "    xor a");
+    drop strbuf_line(@sb, ".l_boot_clr_hram:");
+    drop strbuf_line(@sb, "    ld [hl+], a");
+    drop strbuf_line(@sb, "    dec b");
+    drop strbuf_line(@sb, "    jr nz, .l_boot_clr_hram");
+    drop strbuf_line(@sb, "    ld sp, v_stack_top");
+    drop strbuf_line(@sb, "    ld a, $01");
+    drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+    if (!cm.tiny_32k) {
+        drop strbuf_line(@sb, "    ld [$2000], a");
+        if (cm.mapper == CartMapper.Mbc5) {
+            drop strbuf_line(@sb, "    xor a");
+            drop strbuf_line(@sb, "    ld [$3000], a");
+        }
+        if ((cm.mapper == CartMapper.Mbc1) && (cm.rom_banks > 32i32)) {
+            drop strbuf_line(@sb, "    xor a");
+            drop strbuf_line(@sb, "    ld [$4000], a");
+            drop strbuf_line(@sb, "    ld [$6000], a");
+        }
+    }
+    drop strbuf_line(@sb, "    ; Copy 10-byte OAM DMA routine into HRAM[$FF80]");
+    drop strbuf_line(@sb, "    ld hl, k_oam_dma_rom");
+    drop strbuf_line(@sb, "    ld c, LOW(h_oam_dma)");
+    drop strbuf_line(@sb, "    ld b, h_oam_dma_end - h_oam_dma");
+    drop strbuf_line(@sb, ".l_boot_copy_dma:");
+    drop strbuf_line(@sb, "    ld a, [hl+]");
+    drop strbuf_line(@sb, "    ldh [c], a");
+    drop strbuf_line(@sb, "    inc c");
+    drop strbuf_line(@sb, "    dec b");
+    drop strbuf_line(@sb, "    jr nz, .l_boot_copy_dma");
+    drop strbuf_line(@sb, "    ; Safe LCD disable (checks rLCDC.7 first so bare-$0100 emulators never hang)");
+    drop strbuf_line(@sb, "    ldh a, [$FF40]");
+    drop strbuf_line(@sb, "    and $80");
+    drop strbuf_line(@sb, "    jr z, .l_boot_lcd_off");
+    drop strbuf_line(@sb, ".l_boot_wait_vbl:");
+    drop strbuf_line(@sb, "    ldh a, [$FF44]");
+    drop strbuf_line(@sb, "    cp 144");
+    drop strbuf_line(@sb, "    jr c, .l_boot_wait_vbl");
+    drop strbuf_line(@sb, "    xor a");
+    drop strbuf_line(@sb, "    ldh [$FF40], a");
+    drop strbuf_line(@sb, ".l_boot_lcd_off:");
+    drop strbuf_line(@sb, "    ld a, $E4");
+    drop strbuf_line(@sb, "    ldh [$FF47], a");
+    drop strbuf_line(@sb, "    ld a, $E0");
+    drop strbuf_line(@sb, "    ldh [$FF48], a");
+    drop strbuf_line(@sb, "    ld a, $C0");
+    drop strbuf_line(@sb, "    ldh [$FF49], a");
+    if (sym_init.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    call ", sym_init));
+    }
+    drop strbuf_line(@sb, "    ; Ensure LCD is enabled if on_init left rLCDC.7 == 0");
+    drop strbuf_line(@sb, "    ldh a, [$FF40]");
+    drop strbuf_line(@sb, "    and $80");
+    drop strbuf_line(@sb, "    jr nz, .l_boot_lcd_on");
+    drop strbuf_line(@sb, "    ld a, $91");
+    drop strbuf_line(@sb, "    ldh [$FF40], a");
+    drop strbuf_line(@sb, ".l_boot_lcd_on:");
+    drop strbuf_line(@sb, "    xor a");
+    drop strbuf_line(@sb, "    ldh [$FF0F], a");
+    drop strbuf_line(@sb, string_concat("    ld a, ", raw hex_u8(ie_mask)));
+    drop strbuf_line(@sb, "    ldh [$FFFF], a");
+    drop strbuf_line(@sb, "    ei");
+    drop strbuf_line(@sb, ".l_main_frame_loop:");
+    if (sym_update.len > 0i64) {
+        drop strbuf_line(@sb, string_concat("    call ", sym_update));
+    }
+    drop strbuf_line(@sb, "    xor a");
+    drop strbuf_line(@sb, "    ldh [h_vblank_done], a");
+    drop strbuf_line(@sb, ".l_wait_vbl:");
+    drop strbuf_line(@sb, "    halt");
+    drop strbuf_line(@sb, "    nop");
+    drop strbuf_line(@sb, "    ldh a, [h_vblank_done]");
+    drop strbuf_line(@sb, "    or a");
+    drop strbuf_line(@sb, "    jr z, .l_wait_vbl");
+    drop strbuf_line(@sb, "    jr .l_main_frame_loop");
+    drop strbuf_line(@sb, "");
+
+    // 4. `LOAD "HRAM_OamDma", HRAM[$FF80]` with `ASSERT <= 10`
+    drop strbuf_line(@sb, "SECTION \"ROM0_OamDmaStub\", ROM0");
+    drop strbuf_line(@sb, "k_oam_dma_rom::");
+    drop strbuf_line(@sb, "LOAD \"HRAM_OamDma\", HRAM[$FF80]");
+    drop strbuf_line(@sb, "h_oam_dma::");
+    drop strbuf_line(@sb, "    ld a, HIGH(v_shadow_oam)");
+    drop strbuf_line(@sb, "    ldh [$FF46], a");
+    drop strbuf_line(@sb, "    ld a, 40");
+    drop strbuf_line(@sb, ".l_dma_wait:");
+    drop strbuf_line(@sb, "    dec a");
+    drop strbuf_line(@sb, "    jr nz, .l_dma_wait");
+    drop strbuf_line(@sb, "    ret");
+    drop strbuf_line(@sb, "h_oam_dma_end::");
+    drop strbuf_line(@sb, "    ASSERT (h_oam_dma_end - h_oam_dma) <= 10");
+    drop strbuf_line(@sb, "ENDL");
+    drop strbuf_line(@sb, "");
+
+    // 5. Cross-bank `ROM0` trampoline `f_nitgb_bcall`
+    //    - 28 bytes on 8-bit `$2000` mappers (`MBC1 <= 32` banks, `MBC3 <= 128` banks; target bank in `B`)
+    //    - 48 bytes on 9-bit `MBC5` (`<= 512` banks; target low 8 bits in `C` -> `$2000`, bit 8 in `B` -> `$3000`)
+    //    - Full `$2000` + `$4000` upper-2-bit switching on `>32`-bank `MBC1` (`64` or `128` banks; target bank in `B`)
+    if (emit_bcall || (!cm.tiny_32k)) {
+        drop strbuf_line(@sb, "SECTION \"ROM0_BankTrampoline\", ROM0");
+        drop strbuf_line(@sb, "f_nitgb_bcall::");
+        if (cm.mapper == CartMapper.Mbc5) {
+            drop strbuf_line(@sb, "    ldh [h_bcall_arg_a], a");
+            drop strbuf_line(@sb, "    ldh a, [h_cur_rom_bank]");
+            drop strbuf_line(@sb, "    ld d, a");
+            drop strbuf_line(@sb, "    ld a, [v_cur_rom_bank_hi]");
+            drop strbuf_line(@sb, "    ld e, a");
+            drop strbuf_line(@sb, "    push de");
+            drop strbuf_line(@sb, "    ld a, c");
+            drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+            drop strbuf_line(@sb, "    ld [$2000], a");
+            drop strbuf_line(@sb, "    ld a, b");
+            drop strbuf_line(@sb, "    ld [v_cur_rom_bank_hi], a");
+            drop strbuf_line(@sb, "    ld [$3000], a");
+            drop strbuf_line(@sb, "    ldh a, [h_bcall_arg_a]");
+            drop strbuf_line(@sb, "    call f_nitgb_jp_hl");
+            drop strbuf_line(@sb, "    ldh [h_bcall_ret_a], a");
+            drop strbuf_line(@sb, "    pop de");
+            drop strbuf_line(@sb, "    ld a, d");
+            drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+            drop strbuf_line(@sb, "    ld [$2000], a");
+            drop strbuf_line(@sb, "    ld a, e");
+            drop strbuf_line(@sb, "    ld [v_cur_rom_bank_hi], a");
+            drop strbuf_line(@sb, "    ld [$3000], a");
+            drop strbuf_line(@sb, "    ldh a, [h_bcall_ret_a]");
+            drop strbuf_line(@sb, "    ret");
+        } else {
+            if ((cm.mapper == CartMapper.Mbc1) && (cm.rom_banks > 32i32)) {
+                drop strbuf_line(@sb, "    ldh [h_bcall_arg_a], a");
+                drop strbuf_line(@sb, "    ldh a, [h_cur_rom_bank]");
+                drop strbuf_line(@sb, "    push af");
+                drop strbuf_line(@sb, "    ld a, b");
+                drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+                drop strbuf_line(@sb, "    and $1F");
+                drop strbuf_line(@sb, "    ld [$2000], a");
+                drop strbuf_line(@sb, "    ld a, b");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    and $03");
+                drop strbuf_line(@sb, "    ld [$4000], a");
+                drop strbuf_line(@sb, "    ldh a, [h_bcall_arg_a]");
+                drop strbuf_line(@sb, "    call f_nitgb_jp_hl");
+                drop strbuf_line(@sb, "    ldh [h_bcall_ret_a], a");
+                drop strbuf_line(@sb, "    pop af");
+                drop strbuf_line(@sb, "    ld b, a");
+                drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+                drop strbuf_line(@sb, "    and $1F");
+                drop strbuf_line(@sb, "    ld [$2000], a");
+                drop strbuf_line(@sb, "    ld a, b");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    rlca");
+                drop strbuf_line(@sb, "    and $03");
+                drop strbuf_line(@sb, "    ld [$4000], a");
+                drop strbuf_line(@sb, "    ldh a, [h_bcall_ret_a]");
+                drop strbuf_line(@sb, "    ret");
+            } else {
+                drop strbuf_line(@sb, "    ldh [h_bcall_arg_a], a");
+                drop strbuf_line(@sb, "    ldh a, [h_cur_rom_bank]");
+                drop strbuf_line(@sb, "    push af");
+                drop strbuf_line(@sb, "    ld a, b");
+                drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+                drop strbuf_line(@sb, "    ld [$2000], a");
+                drop strbuf_line(@sb, "    ldh a, [h_bcall_arg_a]");
+                drop strbuf_line(@sb, "    call f_nitgb_jp_hl");
+                drop strbuf_line(@sb, "    ldh [h_bcall_ret_a], a");
+                drop strbuf_line(@sb, "    pop af");
+                drop strbuf_line(@sb, "    ldh [h_cur_rom_bank], a");
+                drop strbuf_line(@sb, "    ld [$2000], a");
+                drop strbuf_line(@sb, "    ldh a, [h_bcall_ret_a]");
+                drop strbuf_line(@sb, "    ret");
+            }
+        }
+        drop strbuf_line(@sb, "f_nitgb_jp_hl::");
+        drop strbuf_line(@sb, "    jp hl");
+        drop strbuf_line(@sb, "");
+    }
+
+    // 6. Dedicated 256-byte Hardware Interrupt/Call Return Stack at `$DF00..$DFFF`
+    drop strbuf_line(@sb, "SECTION \"WRAM_HwStack\", WRAM0[$DF00]");
+    drop strbuf_line(@sb, "v_stack_bottom::");
+    drop strbuf_line(@sb, "    ds 256");
+    drop strbuf_line(@sb, "v_stack_top::");
+    drop strbuf_line(@sb, "");
+
+    pass (raw strbuf_finish(@sb));
+};

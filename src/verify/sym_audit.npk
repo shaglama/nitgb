@@ -1,0 +1,295 @@
+// sym_audit.npk — 9-Rule `nitsm83`/RGBDS Symbol Prefix, Single-Dot, `db` & Post-Link `--sym` Cross-Bank Auditor (Track F, WP-38)
+// Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
+
+mod:sym_audit;
+
+use "../core/intern.npk".*;
+use "../core/mangle.npk".*;
+use "../core/span_fmt.npk".*;
+
+pub struct:SymMapEntry = {
+    string:name;
+    int32:bank;
+    int32:addr;
+};
+
+func:hex_char_val = int32(uint8:c) never fails {
+    if ((c >= 48u8) && (c <= 57u8))  { pass ((c - 48u8) => int32); }
+    if ((c >= 65u8) && (c <= 70u8))  { pass (10i32 + ((c - 65u8) => int32)); }
+    if ((c >= 97u8) && (c <= 102u8)) { pass (10i32 + ((c - 97u8) => int32)); }
+    pass -1i32;
+};
+
+func:parse_hex_slice = int32(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    if (b.len == 0i64) { pass -1i32; }
+    int32:acc = 0i32;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        int32:v = raw hex_char_val(b[i]);
+        if (v < 0i32) { pass -1i32; }
+        acc = ((acc & 4095i32) * 16i32) + v;
+        i = i + 1i64;
+    }
+    pass acc;
+};
+
+pub func:parse_sym_table = List<SymMapEntry>(string:sym_text) never fails {
+    List<SymMapEntry>:out = raw list_init::<SymMapEntry>(32i64);
+    fixed uint8[]:b = string_bytes(sym_text);
+    int64:pos = 0i64;
+    while (pos <= b.len) decreases (b.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(sym_text, 10u8, pos);
+        int64:end_p = b.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:ln = raw trim_ascii(raw slice_safe(sym_text, pos, end_p));
+        pos = end_p + 1i64;
+
+        if ((ln.len > 0i64) && (!(raw str_starts(ln, ";")))) {
+            int64:col = raw find_byte_from(ln, 58u8, 0i64); // ':'
+            int64:sp  = raw find_byte_from(ln, 32u8, 0i64); // ' '
+            if (sp < 0i64) { sp = raw find_byte_from(ln, 9u8, 0i64); } // '\t'
+            if ((col > 0i64) && (sp > (col + 1i64))) {
+                int32:bk = raw parse_hex_slice(raw slice_safe(ln, 0i64, col));
+                int32:ad = raw parse_hex_slice(raw slice_safe(ln, col + 1i64, sp));
+                string:nm = raw trim_ascii(raw slice_safe(ln, sp + 1i64, ln.len));
+                if ((bk >= 0i32) && (ad >= 0i32) && (nm.len > 0i64)) {
+                    drop list_push(@out, SymMapEntry{ name: move(nm), bank: bk, addr: ad });
+                }
+            }
+        }
+    }
+    pass out;
+};
+
+func:lookup_sym_idx = int32(List<SymMapEntry>:syms, string:nm) never fails {
+    int64:i = 0i64;
+    while (i < syms.count) decreases (syms.count - i) {
+        if (string_equals(syms[i].name, nm)) {
+            pass (i =>! int32);
+        }
+        i = i + 1i64;
+    }
+    pass -1i32;
+};
+
+func:is_sym_ident_byte = bool(uint8:c) never fails {
+    if ((c >= 48u8) && (c <= 57u8))  { pass true; }
+    if ((c >= 65u8) && (c <= 90u8))  { pass true; }
+    if ((c >= 97u8) && (c <= 122u8)) { pass true; }
+    if (c == 95u8)                   { pass true; }
+    pass false;
+};
+
+// Extracts every `k_<ident>` ROM-constant symbol referenced on an assembly instruction line (`ld hl, k_...`, `ld a, [k_...]`, `LOW(k_...)`, etc.).
+func:extract_rom_const_refs = List<string>(string:ln) never fails {
+    List<string>:out = raw list_init::<string>(2i64);
+    fixed uint8[]:b = string_bytes(ln);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (raw is_sym_ident_byte(b[i])) {
+            int64:st = i;
+            while ((i < b.len) && (raw is_sym_ident_byte(b[i]))) decreases (b.len - i) {
+                i = i + 1i64;
+            }
+            string:tok = raw slice_safe(ln, st, i);
+            if (raw str_starts(tok, "k_")) {
+                drop list_push(@out, move(tok));
+            }
+        } else {
+            i = i + 1i64;
+        }
+    }
+    pass out;
+};
+
+func:extract_direct_branch_target = string(string:ln) never fails {
+    string:rest = "";
+    if (raw str_starts(ln, "call ")) {
+        rest = raw trim_ascii(raw slice_safe(ln, 5i64, ln.len));
+    } else {
+        if (raw str_starts(ln, "jp ")) {
+            rest = raw trim_ascii(raw slice_safe(ln, 3i64, ln.len));
+        } else {
+            pass "";
+        }
+    }
+    if (string_equals(rest, "hl")) { pass ""; }
+    int64:cm = raw find_byte_from(rest, 44u8, 0i64); // ','
+    if (cm >= 0i64) {
+        rest = raw trim_ascii(raw slice_safe(rest, cm + 1i64, rest.len));
+    }
+    if (raw str_starts(rest, "f_")) {
+        pass rest;
+    }
+    pass "";
+};
+
+func:parse_section_romx_bank = int32(string:ln) never fails {
+    int64:bi = raw find_sub_from(ln, "BANK[", 0i64);
+    if (bi < 0i64) { pass 0i32; }
+    int64:rb = raw find_byte_from(ln, 93u8, bi + 5i64); // ']'
+    if (rb <= (bi + 5i64)) { pass 0i32; }
+    bool:ok = false;
+    int64:bk = raw parse_i64_dec_checked(raw trim_ascii(raw slice_safe(ln, bi + 5i64, rb)), @ok);
+    if ((!ok) || (bk < 0i64) || (bk > 512i64)) { pass 0i32; }
+    pass (bk =>! int32);
+};
+
+// `NITGB-VERIFY-006` Post-Link `--sym` (`BANK:ADDR NAME`) Cross-Bank Direct-Call & Banked-Constant Auditor:
+// Verifies from the assembler/linker's actual placed symbol table that no function makes:
+//   1. A direct `call f_target` or `jp f_target` into a `ROMX` (`addr >= $4000`) symbol residing in a different bank.
+//   2. A read/address reference to a `ROMX` (`addr >= $4000`) constant `k_target` from `ROM0`, an ISR, or a different `ROMX` bank (`A6`).
+pub func:audit_postlink_sym_cross_bank_calls = List<CompilerDiag>(
+    string:asm_text,
+    string:sym_text,
+    bool:tiny_32k,
+    string:origin_npk
+) never fails {
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+    if (tiny_32k) { pass diags; }
+
+    List<SymMapEntry>:syms = raw parse_sym_table(sym_text);
+    fixed uint8[]:b = string_bytes(asm_text);
+    int64:pos = 0i64;
+    int32:asm_ln = 1i32;
+    int32:cur_bank = 0i32;
+    int32:cur_addr = 0i32;
+    string:cur_fn = "";
+
+    while (pos <= b.len) decreases (b.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(asm_text, 10u8, pos);
+        int64:end_p = b.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:raw_ln = raw slice_safe(asm_text, pos, end_p);
+        pos = end_p + 1i64;
+
+        string:ln = raw trim_ascii(raw_ln);
+        if ((ln.len > 0i64) && (!(raw str_starts(ln, ";")))) {
+            if (raw str_starts(ln, "SECTION ")) {
+                cur_fn = "<section>";
+                if ((raw find_sub_from(ln, "ROMX", 0i64)) >= 0i64) {
+                    int32:sbk = raw parse_section_romx_bank(ln);
+                    if (sbk <= 0i32) { sbk = 1i32; }
+                    cur_bank = sbk;
+                    cur_addr = 16384i32;
+                } else {
+                    cur_bank = 0i32;
+                    cur_addr = 0i32;
+                }
+            } else {
+                fixed uint8[]:rlb = string_bytes(raw_ln);
+                bool:col0 = (rlb.len > 0i64) && (rlb[0i64] != 32u8) && (rlb[0i64] != 9u8);
+                if (col0 && ((raw str_ends(ln, "::")) || (raw str_ends(ln, ":")))) {
+                    string:lbl = string_concat(ln, "");
+                    if (raw str_ends(lbl, "::")) {
+                        lbl = raw slice_safe(lbl, 0i64, lbl.len - 2i64);
+                    } else {
+                        lbl = raw slice_safe(lbl, 0i64, lbl.len - 1i64);
+                    }
+                    if (raw str_starts(lbl, "f_")) {
+                        int32:sidx = raw lookup_sym_idx(syms, lbl);
+                        cur_fn = move(lbl);
+                        if (sidx >= 0i32) {
+                            cur_bank = syms[sidx => int64].bank;
+                            cur_addr = syms[sidx => int64].addr;
+                        }
+                    }
+                } else {
+                    bool:caller_in_rom0 = (cur_addr < 16384i32) && (cur_bank == 0i32);
+
+                    // 1. Direct cross-bank `call f_*` / `jp f_*` check
+                    string:tgt = raw extract_direct_branch_target(ln);
+                    if ((tgt.len > 0i64) && (!string_equals(tgt, "f_nitgb_bcall")) && (!string_equals(tgt, "f_nitgb_jp_hl"))) {
+                        int32:tidx = raw lookup_sym_idx(syms, tgt);
+                        if (tidx >= 0i32) {
+                            int32:tbk   = syms[tidx => int64].bank;
+                            int32:taddr = syms[tidx => int64].addr;
+                            bool:target_in_romx = (taddr >= 16384i32) || (tbk > 0i32);
+                            if (target_in_romx && (caller_in_rom0 || (cur_bank != tbk))) {
+                                drop list_push(@diags, raw make_diag(
+                                    1006i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                                    string_concat("NITGB-VERIFY-006: Post-link --sym audit caught direct cross-bank call/jump from ",
+                                    string_concat(cur_fn, string_concat(" (bank ", string_concat(int_to_string(cur_bank => int64),
+                                    string_concat(") to ", string_concat(tgt, string_concat(" in ROMX bank ", int_to_string(tbk => int64))))))))
+                                ));
+                            }
+                        }
+                    }
+
+                    // 2. Banked `ROMX` constant `k_*` reference check (`A6`: must only be referenced from the exact same `ROMX` bank!)
+                    if (cur_fn.len > 0i64) {
+                        List<string>:krefs = raw extract_rom_const_refs(ln);
+                        int64:ki = 0i64;
+                        while (ki < krefs.count) decreases (krefs.count - ki) {
+                            int32:kidx = raw lookup_sym_idx(syms, krefs[ki]);
+                            if (kidx >= 0i32) {
+                                int32:kbk   = syms[kidx => int64].bank;
+                                int32:kaddr = syms[kidx => int64].addr;
+                                bool:const_in_romx = (kaddr >= 16384i32) || (kbk > 0i32);
+                                if (const_in_romx && (caller_in_rom0 || (cur_bank != kbk))) {
+                                    drop list_push(@diags, raw make_diag(
+                                        1006i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                                        string_concat("NITGB-VERIFY-006: Post-link --sym audit caught cross-bank ROMX constant access from ",
+                                        string_concat(cur_fn, string_concat(" (bank ", string_concat(int_to_string(cur_bank => int64),
+                                        string_concat(") to ", string_concat(krefs[ki], string_concat(" in ROMX bank ", int_to_string(kbk => int64))))))))
+                                    ));
+                                }
+                            }
+                            ki = ki + 1i64;
+                        }
+                    }
+                }
+            }
+        }
+        asm_ln = asm_ln + 1i32;
+    }
+    pass diags;
+};
+
+pub func:audit_emitted_asm_syntax = List<CompilerDiag>(string:asm_text, string:origin_npk) never fails {
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+    fixed uint8[]:b = string_bytes(asm_text);
+    int64:pos = 0i64;
+    int32:asm_ln = 1i32;
+
+    while (pos <= b.len) decreases (b.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(asm_text, 10u8, pos);
+        int64:end_p = b.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:raw_ln = raw slice_safe(asm_text, pos, end_p);
+        pos = end_p + 1i64;
+
+        string:ln = raw trim_ascii(raw_ln);
+        if ((ln.len > 0i64) && (!(raw str_starts(ln, ";")))) {
+            fixed uint8[]:rlb = string_bytes(raw_ln);
+            bool:col0 = (rlb.len > 0i64) && (rlb[0i64] != 32u8) && (rlb[0i64] != 9u8);
+            if (col0 && ((raw str_ends(ln, ":")) || (raw str_ends(ln, "::")))) {
+                string:sym = string_concat(ln, "");
+                if (raw str_ends(sym, "::")) {
+                    sym = raw slice_safe(sym, 0i64, sym.len - 2i64);
+                } else {
+                    sym = raw slice_safe(sym, 0i64, sym.len - 1i64);
+                }
+                if (!(raw is_valid_nitsm83_symbol(sym))) {
+                    drop list_push(@diags, raw make_diag(
+                        3001i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                        string_concat("NITGB-ASM-001: Emitted label violates nitsm83/RGBDS reserved-word prefix/dot shield: ", sym)
+                    ));
+                }
+            }
+
+            if (raw str_starts(ln, "db ")) {
+                if ((raw find_byte_from(ln, 34u8, 0i64)) >= 0i64) {
+                    drop list_push(@diags, raw make_diag(
+                        3001i32, true, origin_npk, 1i32, 1i32, asm_ln,
+                        "NITGB-ASM-001: Emitted `db` contains a string literal instead of numeric byte operands"
+                    ));
+                }
+            }
+        }
+        asm_ln = asm_ln + 1i32;
+    }
+
+    pass diags;
+};

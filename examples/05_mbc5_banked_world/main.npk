@@ -1,0 +1,88 @@
+// main.npk — Rung 5 Trophy Cartridge: `05_mbc5_banked_world`
+// Demonstrates 64 KiB 4-bank `MBC5` (`$19`) `ROMX` placement (`BANK[1]`, `BANK[2]`, `BANK[3]`),
+// nested cross-bank `f_nitgb_bcall` calls (`ROM0 -> ROMX[1] -> ROMX[2] -> ROMX[3]`),
+// and `NITGB-VERIFY-006` compliance while `VBlank` ISR fires safely in fixed `ROM0`!
+// Made with Gemini 4 Carbon
+
+mod:main;
+
+use "../../sdk/lib.npk".*;
+
+
+fixed uint8[14]:K_MBC5_BANNER = [77u8,66u8,67u8,53u8,32u8,54u8,52u8,75u8,66u8,32u8,79u8,75u8,33u8,33u8];
+
+pub struct:GameState = {
+    JoyState:joy;
+    uint8:active_bank;
+    uint8:bank_checksum;
+    uint8:sprite_x;
+};
+
+// Placed in `ROMX, BANK[3]` (`romx_b3_*` convention recognized by `ll_reader` & `bank_plan`)
+pub func:romx_b3_compute_bonus = uint8(uint8:seed) never fails {
+    pass (seed +% 37u8);
+};
+
+// Placed in `ROMX, BANK[2]`, calls across banks into `ROMX, BANK[3]` via `f_nitgb_bcall`!
+pub func:romx_b2_sector_step = uint8(uint8:x_in) never fails {
+    uint8:b3 = raw romx_b3_compute_bonus(x_in);
+    pass (b3 ^ 15u8);
+};
+
+// Placed in `ROMX, BANK[1]`, calls across banks into `ROMX, BANK[2]` via `f_nitgb_bcall`!
+pub func:romx_b1_world_tick = uint8(uint8:tick_in) never fails {
+    uint8:b2 = raw romx_b2_sector_step(tick_in);
+    pass (b2 +% 3u8);
+};
+
+pub func:on_init = NIL(LcdOffToken->:lcd, GameState->:s) never fails {
+    assert_static(comptime(ui_fits_20(2i32, 14i32)) == true); // "MBC5 64KB OK!!"
+    drop font_upload_64_lcdoff(lcd, VRAM_TILES_8000);
+    int32:c = 0i32;
+    while (c < 14i32) decreases (14i32 - c) {
+        drop ppu_bg_put_lcdoff(lcd, 3i32, 2i32 + c, raw ascii_to_font_tile(K_MBC5_BANNER[c => int64], 0u8));
+        c = c + 1i32;
+    }
+
+    drop joy_reset(@(s.joy));
+    s.active_bank = 1u8;
+    s.bank_checksum = raw romx_b1_world_tick(10u8);
+    s.sprite_x = 48u8;
+    drop oam_clear_all();
+    drop oam_put_8x8(0u8, 48u8, 80u8, 35u8, 0u8); // 'C'
+    drop nitgb_hw_mmio_write(R_LCDC, LCDCF_ON | LCDCF_BG8000 | LCDCF_OBJON | LCDCF_BGON);
+    pass NIL;
+};
+
+pub func:on_update = NIL(GameState->:s) never fails {
+    uint8:held = raw joy_poll_hw();
+    drop joy_update(@(s.joy), held);
+
+    // Nested cross-bank call chain `ROM0 -> BANK[1] -> BANK[2] -> BANK[3]` every frame!
+    s.bank_checksum = raw romx_b1_world_tick(s.bank_checksum);
+    s.active_bank = ((s.bank_checksum & 1u8) + 1u8);
+    s.sprite_x = 32u8 +% (s.bank_checksum & 63u8);
+    drop oam_put_8x8(0u8, s.sprite_x, 80u8, 35u8, 0u8);
+    pass NIL;
+};
+
+pub func:on_vblank = NIL(VBlankToken->:vbl, GameState->:s) never fails {
+    drop oam_flush_dma(vbl);
+    drop ppu_vram_put_vblank(vbl, (comptime(bg_map_addr(6i64, 8i64))) =>! uint16, 16u8 +% (s.active_bank & 7u8));
+    pass NIL;
+};
+
+func:main = int32(cstring[]:_~argv) { exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds) { exit 84i32; }, (IntOverflow) { exit 83i32; },
+        (DivByZero) { exit 86i32; }, (DivOverflow) { exit 87i32; },
+        (ShiftRange) { exit 85i32; }, (LimitViolated) { exit 81i32; },
+        (DecreasesViolated) { exit 99i32; }, (HeapOom) { exit 92i32; },
+        (HeapBadRequest) { exit 91i32; }, (StackExhausted) { exit 97i32; },
+        (MachineFault) { exit 98i32; }, (Unreachable) { exit 95i32; },
+        (WildLeak) { exit 96i32; }, (DriverLeak) { exit 94i32; },
+        (*) { exit 99i32; }
+    }
+    exit 9i32;
+};

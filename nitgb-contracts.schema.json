@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nitgb:contracts:schema:v1",
+  "title": "nitgb Compiler, Static Hardware Verifier & Source-Map Contracts (v1)",
+  "description": "Frozen JSON wire contracts emitted by nitgb-core and the nitgb CLI driver across PORT-07, PORT-11, PORT-12, and PORT-13.",
+  "type": "object",
+  "required": ["schema_version", "kind", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "WcetReportV1",
+        "IsrClobberAuditV1",
+        "StaticFrameMapV1",
+        "SourceMapV1",
+        "DiagnosticReportV1",
+        "RomChecksumsV1"
+      ]
+    },
+    "payload": {
+      "oneOf": [
+        { "$ref": "#/$defs/WcetReportV1" },
+        { "$ref": "#/$defs/IsrClobberAuditV1" },
+        { "$ref": "#/$defs/StaticFrameMapV1" },
+        { "$ref": "#/$defs/SourceMapV1" },
+        { "$ref": "#/$defs/DiagnosticReportV1" },
+        { "$ref": "#/$defs/RomChecksumsV1" }
+      ]
+    }
+  },
+  "$defs": {
+    "RootKind": {
+      "type": "string",
+      "enum": ["MainRoot", "VBlankRoot", "StatRoot", "TimerRoot", "SerialJoyRoot"]
+    },
+    "SourceSpan": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "WcetEntry": {
+      "type": "object",
+      "required": ["root", "entry_symbol", "wcet_tcycles", "budget_tcycles", "includes_oam_dma", "passed", "critical_path"],
+      "additionalProperties": false,
+      "properties": {
+        "root": { "$ref": "#/$defs/RootKind" },
+        "entry_symbol": { "type": "string", "pattern": "^f_[A-Za-z0-9_]+$" },
+        "wcet_tcycles": { "type": "integer", "minimum": 0 },
+        "budget_tcycles": { "type": "integer", "minimum": 1 },
+        "includes_oam_dma": { "type": "boolean" },
+        "passed": { "type": "boolean" },
+        "critical_path": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "WcetReportV1": {
+      "type": "object",
+      "required": ["entries", "all_passed"],
+      "additionalProperties": false,
+      "properties": {
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/WcetEntry" }
+        },
+        "all_passed": { "type": "boolean" }
+      }
+    },
+    "IsrClobberEntry": {
+      "type": "object",
+      "required": ["root", "vector_addr_hex", "entry_symbol", "clobbered_mask", "saved_mask", "unsaved_mask", "stack_delta_bytes", "passed"],
+      "additionalProperties": false,
+      "properties": {
+        "root": { "$ref": "#/$defs/RootKind" },
+        "vector_addr_hex": { "type": "string", "enum": ["$0040", "$0048", "$0050", "$0058", "$0060"] },
+        "entry_symbol": { "type": "string", "pattern": "^f_[A-Za-z0-9_]+$" },
+        "clobbered_mask": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "saved_mask": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "unsaved_mask": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "stack_delta_bytes": { "type": "integer" },
+        "passed": { "type": "boolean" }
+      }
+    },
+    "IsrClobberAuditV1": {
+      "type": "object",
+      "required": ["isrs", "all_passed"],
+      "additionalProperties": false,
+      "properties": {
+        "isrs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IsrClobberEntry" }
+        },
+        "all_passed": { "type": "boolean" }
+      }
+    },
+    "RootFrameBudget": {
+      "type": "object",
+      "required": ["root", "hram_bytes", "wram0_peak_overlay_bytes", "max_union_depth", "function_count"],
+      "additionalProperties": false,
+      "properties": {
+        "root": { "$ref": "#/$defs/RootKind" },
+        "hram_bytes": { "type": "integer", "minimum": 0, "maximum": 113 },
+        "wram0_peak_overlay_bytes": { "type": "integer", "minimum": 0, "maximum": 8192 },
+        "max_union_depth": { "type": "integer", "minimum": 0, "maximum": 60 },
+        "function_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "StaticFrameMapV1": {
+      "type": "object",
+      "required": ["total_hram_frame_bytes", "hram_budget_bytes", "total_wram0_bytes", "preemption_disjoint", "roots"],
+      "additionalProperties": false,
+      "properties": {
+        "total_hram_frame_bytes": { "type": "integer", "minimum": 0, "maximum": 113 },
+        "hram_budget_bytes": { "type": "integer", "const": 113 },
+        "total_wram0_bytes": { "type": "integer", "minimum": 0, "maximum": 8192 },
+        "preemption_disjoint": { "type": "boolean" },
+        "roots": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/RootFrameBudget" }
+        }
+      }
+    },
+    "SourceMapEntry": {
+      "type": "object",
+      "required": ["asm_line", "section_name", "npk_span"],
+      "additionalProperties": false,
+      "properties": {
+        "asm_line": { "type": "integer", "minimum": 1 },
+        "section_name": { "type": "string", "minLength": 1 },
+        "npk_span": { "$ref": "#/$defs/SourceSpan" }
+      }
+    },
+    "SourceMapV1": {
+      "type": "object",
+      "required": ["asm_file", "entries"],
+      "additionalProperties": false,
+      "properties": {
+        "asm_file": { "type": "string", "minLength": 1 },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SourceMapEntry" }
+        }
+      }
+    },
+    "DiagnosticItem": {
+      "type": "object",
+      "required": ["code", "severity", "message", "origin_span"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "integer", "minimum": 1001, "maximum": 3999 },
+        "severity": { "type": "string", "enum": ["error", "warning"] },
+        "message": { "type": "string", "minLength": 1 },
+        "origin_span": { "$ref": "#/$defs/SourceSpan" },
+        "asm_line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "DiagnosticReportV1": {
+      "type": "object",
+      "required": ["error_count", "warning_count", "diagnostics"],
+      "additionalProperties": false,
+      "properties": {
+        "error_count": { "type": "integer", "minimum": 0 },
+        "warning_count": { "type": "integer", "minimum": 0 },
+        "diagnostics": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DiagnosticItem" }
+        }
+      }
+    },
+    "RomChecksumsV1": {
+      "type": "object",
+      "required": ["rom_path", "size_bytes", "rom_banks", "cartridge_type_hex", "logo_zeroed_48b", "header_checksum_hex", "global_checksum_hex", "sha256", "assembler"],
+      "additionalProperties": false,
+      "properties": {
+        "rom_path": { "type": "string", "minLength": 1 },
+        "size_bytes": { "type": "integer", "minimum": 32768 },
+        "rom_banks": { "type": "integer", "minimum": 2, "maximum": 512 },
+        "cartridge_type_hex": { "type": "string", "pattern": "^\\$[0-9A-F]{2}$" },
+        "logo_zeroed_48b": { "type": "boolean" },
+        "header_checksum_hex": { "type": "string", "pattern": "^\\$[0-9A-F]{2}$" },
+        "global_checksum_hex": { "type": "string", "pattern": "^\\$[0-9A-F]{4}$" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "assembler": { "type": "string", "pattern": "^(nitsm83|rgbds-[0-9A-Za-z._-]+)$" }
+      }
+    }
+  }
+}
