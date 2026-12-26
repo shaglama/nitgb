@@ -410,7 +410,14 @@ pub func:isel_call_or_intrinsic = bool(
     int32:cl = ins.dbg_col;
     string:cal = string_concat(ins.callee, "");
 
-    if (string_equals(cal, "@npk_chain_reset") || string_equals(cal, "@npk_trap") ||
+    if (string_equals(cal, "@npk_trap")) {
+        // `ll_validate` has checked that the argument is a constant
+        if ((ins.call_args.count != 1i64) || (ins.call_args[0i64].kind != OpKind.Imm)) { pass false; }
+        drop mir_emit_trap(out, ins.call_args[0i64].imm, ln, cl);
+        pass true;
+    }
+
+    if (string_equals(cal, "@npk_chain_reset") ||
         raw str_starts(cal, "@llvm.assume") || raw str_starts(cal, "@llvm.lifetime.")) {
         pass true;
     }

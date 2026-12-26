@@ -3,6 +3,7 @@
 mod:test_isel_sm83;
 
 use "../../src/core/intern.npk".*;
+use "../../src/core/pool.npk".*;
 use "../../src/contracts/sm83_ir.npk".*;
 use "../../src/ir/ll_globals.npk".*;
 use "../../src/ir/ll_reader.npk".*;
@@ -24,6 +25,94 @@ func:items_contain = bool(List<Sm83Item>:items, string:needle) never fails {
         i = i + 1i64;
     }
     pass false;
+};
+
+// The `.asm` that `ir_txt` compiles to, or "" when it is refused.
+func:listing_of = string(string:ir_txt, string:toml_txt) never fails {
+    CoreCompileOutput:res = raw compile_ll_to_sm83(ir_txt, toml_txt, "g.npk", "g.asm");
+    if (!res.ok) { pass ""; }
+    pass string_concat(res.asm_text, "");
+};
+
+func:split_lines = List<string>(string:txt) never fails {
+    List<string>:out = raw list_init::<string>(256i64);
+    int64:from = 0i64;
+    int64:nl = raw find_byte_from(txt, 10u8, 0i64);
+    while (nl >= 0i64) decreases (txt.len - from) {
+        drop list_push(@out, raw slice_safe(txt, from, nl));
+        from = nl + 1i64;
+        nl = raw find_byte_from(txt, 10u8, from);
+    }
+    pass out;
+};
+
+// True iff some block of `asm_txt` loads `code` and enters the trap routine, and the block is entered: by a jump to its
+// label, or from the line above.
+func:reaches_trap = bool(string:asm_txt, string:code) never fails {
+    List<string>:lns = raw split_lines(asm_txt);
+    int64:i = 1i64;
+    while ((i + 2i64) < lns.count) decreases (lns.count - i) {
+        if (string_equals(lns[i + 2i64], "    jp f_nitgb_trap") && string_equals(lns[i + 1i64], string_concat("    ld a, ", code)) &&
+            (raw str_ends(lns[i], ":"))) {
+            string:lbl = raw slice_safe(lns[i], 0i64, lns[i].len - 1i64);
+            string:above = string_concat(lns[i - 1i64], "");
+            bool:is_jump = (raw str_starts(above, "    jr ")) || (raw str_starts(above, "    jp "));
+            bool:falls_in = (!(raw str_starts(above, "    ret"))) &&
+                            ((!is_jump) || ((raw find_sub_from(above, ", ", 0i64)) >= 0i64));
+            pass (falls_in || ((raw find_sub_from(asm_txt, string_concat(" ", string_concat(lbl, "\n")), 0i64)) >= 0i64));
+        }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+func:never_traps = bool(string:asm_txt) never fails {
+    pass ((asm_txt.len > 0i64) && ((raw find_sub_from(asm_txt, "jp f_nitgb_trap", 0i64)) < 0i64));
+};
+
+// The first `jr`/`jp` target `.l_*` of `asm_txt` that has no label line, or "".
+func:first_missing_label = string(string:asm_txt) never fails {
+    List<string>:lns = raw split_lines(asm_txt);
+    int64:i = 0i64;
+    while (i < lns.count) decreases (lns.count - i) {
+        if ((raw str_starts(lns[i], "    jr ")) || (raw str_starts(lns[i], "    jp "))) {
+            int64:lp = raw find_sub_from(lns[i], ".l_", 0i64);
+            if (lp >= 0i64) {
+                string:lbl = raw slice_safe(lns[i], lp, lns[i].len);
+                if ((raw find_sub_from(asm_txt, string_concat("\n", string_concat(lbl, ":")), 0i64)) < 0i64) { pass lbl; }
+            }
+        }
+        i = i + 1i64;
+    }
+    pass "";
+};
+
+fixed string[6]:K_OV_OPS = ["uadd", "usub", "umul", "sadd", "ssub", "smul"];
+
+// One `with.overflow` operation on two values from memory, whose overflow bit guards its result.
+func:overflow_guard_ir = string(string:ov_op, string:ty) never fails {
+    string:tup = string_concat("{ ", string_concat(ty, ", i1 }"));
+    string:cal = string_concat(" @llvm.", string_concat(ov_op, string_concat(".with.overflow.", ty)));
+    StrBuf:sb = raw strbuf_new(1024i64);
+    drop strbuf_line(@sb, "declare void @npk_trap(i32)");
+    drop strbuf_line(@sb, "%GameState = type { [6 x i8] }");
+    drop strbuf_line(@sb, "define { i32 } @npk.g.on_update(ptr %s) {");
+    drop strbuf_line(@sb, "entry:");
+    drop strbuf_line(@sb, "  %pb = getelementptr i8, ptr %s, i64 2");
+    drop strbuf_line(@sb, string_concat("  %a = load ", string_concat(ty, ", ptr %s")));
+    drop strbuf_line(@sb, string_concat("  %b = load ", string_concat(ty, ", ptr %pb")));
+    drop strbuf_line(@sb, string_concat("  %t = call ", string_concat(tup, string_concat(cal, string_concat("(", string_concat(ty, string_concat(" %a, ", string_concat(ty, " %b)"))))))));
+    drop strbuf_line(@sb, string_concat("  %r = extractvalue ", string_concat(tup, " %t, 0")));
+    drop strbuf_line(@sb, string_concat("  %o = extractvalue ", string_concat(tup, " %t, 1")));
+    drop strbuf_line(@sb, "  br i1 %o, label %bad, label %good");
+    drop strbuf_line(@sb, "bad:");
+    drop strbuf_line(@sb, "  call void @npk_trap(i32 -4110)");
+    drop strbuf_line(@sb, "  unreachable");
+    drop strbuf_line(@sb, "good:");
+    drop strbuf_line(@sb, string_concat("  store ", string_concat(ty, " %r, ptr %s")));
+    drop strbuf_line(@sb, "  ret { i32 } zeroinitializer");
+    drop strbuf_line(@sb, "}");
+    pass (raw strbuf_finish(@sb));
 };
 
 func:main = int32(cstring[]:_~argv) {
@@ -307,6 +396,53 @@ func:main = int32(cstring[]:_~argv) {
     if ((raw find_sub_from(mbc5_res.asm_text, "ld bc, $012C", 0i64)) < 0i64) { exit 45i32; }
     if ((raw find_sub_from(mbc5_res.asm_text, "ld [$3000], a", 0i64)) < 0i64) { exit 46i32; }
     if ((raw find_sub_from(mbc5_res.asm_text, "v_cur_rom_bank_hi::", 0i64)) < 0i64) { exit 47i32; }
+
+    // 10. A failed check jumps to the shared trap routine with its error code. For each kind of guard: a program whose
+    //     check can fail has a jump to a block that loads the code and enters the routine, and its twin, where the check
+    //     is proven or not needed, never mentions the routine. (These check the listing. They don't run it.)
+    string:g_toml = "[package]\nname = \"g\"\nentry = \"g.npk\"\n[cartridge]\ntitle = \"G\"\nmbc = \"rom_only\"\nrom_banks = 2\n";
+
+    // integer overflow: error code `$0E`
+    if (!(raw reaches_trap(raw listing_of("declare void @npk_trap(i32)\ndeclare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %t = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %v, i8 200)\n  %r = extractvalue { i8, i1 } %t, 0\n  %o = extractvalue { i8, i1 } %t, 1\n  br i1 %o, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4110)\n  unreachable\ngood:\n  %po = getelementptr i8, ptr %s, i64 1\n  store i8 %r, ptr %po\n  ret { i32 } zeroinitializer\n}\n", g_toml), "$0E"))) { exit 48i32; }
+    if (!(raw never_traps(raw listing_of("declare void @npk_trap(i32)\ndeclare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %w = zext i8 %v to i32\n  %t = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %w, i32 200)\n  %x = extractvalue { i32, i1 } %t, 0\n  %o = extractvalue { i32, i1 } %t, 1\n  br i1 %o, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4110)\n  unreachable\ngood:\n  %r = trunc i32 %x to i8\n  %po = getelementptr i8, ptr %s, i64 1\n  store i8 %r, ptr %po\n  ret { i32 } zeroinitializer\n}\n", g_toml)))) { exit 49i32; }
+
+    // `decreases`: error code `$17`
+    if (!(raw reaches_trap(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ %n, %latch ]\n  %c = icmp slt i32 %i, 20\n  br i1 %c, label %body, label %done\nbody:\n  %m = sub nsw i32 10, %i\n  %neg = icmp slt i32 %m, 1\n  br i1 %neg, label %bad, label %latch\nlatch:\n  %n = add nsw i32 %i, 1\n  br label %hdr\nbad:\n  call void @npk_trap(i32 -4119)\n  unreachable\ndone:\n  ret { i32 } zeroinitializer\n}\n", g_toml), "$17"))) { exit 50i32; }
+    if (!(raw never_traps(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ %n, %latch ]\n  %c = icmp slt i32 %i, 20\n  br i1 %c, label %latch, label %done\nlatch:\n  %n = add nsw i32 %i, 1\n  br label %hdr\ndone:\n  ret { i32 } zeroinitializer\n}\n", g_toml)))) { exit 51i32; }
+
+    // `limit`: error code `$0F`
+    if (!(raw reaches_trap(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %r = and i8 %v, 7\n  %c = icmp ugt i8 %r, 5\n  br i1 %c, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4111)\n  unreachable\ngood:\n  %po = getelementptr i8, ptr %s, i64 1\n  store i8 %r, ptr %po\n  ret { i32 } zeroinitializer\n}\n", g_toml), "$0F"))) { exit 52i32; }
+    if (!(raw never_traps(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %r = and i8 %v, 3\n  %po = getelementptr i8, ptr %s, i64 1\n  store i8 %r, ptr %po\n  ret { i32 } zeroinitializer\n}\n", g_toml)))) { exit 53i32; }
+
+    // out of bounds: error code `$03`
+    if (!(raw reaches_trap(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %k = and i8 %v, 15\n  %c = icmp ult i8 %k, 8\n  br i1 %c, label %good, label %bad\nbad:\n  call void @npk_trap(i32 -4099)\n  unreachable\ngood:\n  %z = zext i8 %k to i64\n  %b = getelementptr i8, ptr %s, i64 2\n  %e = getelementptr [8 x i8], ptr %b, i64 0, i64 %z\n  store i8 1, ptr %e\n  ret { i32 } zeroinitializer\n}\n", g_toml), "$03"))) { exit 54i32; }
+    if (!(raw never_traps(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %k = and i8 %v, 7\n  %z = zext i8 %k to i64\n  %b = getelementptr i8, ptr %s, i64 2\n  %e = getelementptr [8 x i8], ptr %b, i64 0, i64 %z\n  store i8 1, ptr %e\n  ret { i32 } zeroinitializer\n}\n", g_toml)))) { exit 55i32; }
+
+    // trapping `switch` default: error code `$06`
+    if (!(raw reaches_trap(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  switch i8 %v, label %bad [\n    i8 0, label %c0\n    i8 1, label %c1\n  ]\nbad:\n  call void @npk_trap(i32 -4102)\n  unreachable\nc0:\n  store i8 7, ptr %s\n  ret { i32 } zeroinitializer\nc1:\n  store i8 9, ptr %s\n  ret { i32 } zeroinitializer\n}\n", g_toml), "$06"))) { exit 56i32; }
+    if (!(raw never_traps(raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  switch i8 %v, label %c1 [\n    i8 0, label %c0\n  ]\nc0:\n  store i8 7, ptr %s\n  ret { i32 } zeroinitializer\nc1:\n  store i8 9, ptr %s\n  ret { i32 } zeroinitializer\n}\n", g_toml)))) { exit 57i32; }
+
+    // The routine itself, once per cartridge, guarded or not
+    string:g_any = raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  ret { i32 } zeroinitializer\n}\n", g_toml);
+    if ((raw find_sub_from(g_any, "SECTION \"ROM0_Trap\", ROM0\nf_nitgb_trap::\n    di\n    ldh [h_trap_code], a\n    ld a, $FF\n    ldh [$FF47], a\n.l_trap_hold:\n    jr .l_trap_hold\n", 0i64)) < 0i64) { exit 58i32; }
+    if ((raw find_sub_from(g_any, "\nh_trap_code::\n    ds 1\n", 0i64)) < 0i64) { exit 59i32; }
+    if (((raw trap_code_byte(-4097i32)) != 1i32) || ((raw trap_code_byte(-4350i32)) != 254i32) || ((raw trap_code_byte(-4351i32)) != 255i32) ||
+        ((raw trap_code_byte(-4096i32)) != 255i32) || ((raw trap_code_byte(1i32)) != 255i32)) { exit 60i32; }
+
+    // Every 8- and 16-bit overflow bit is lowered, at both widths
+    int64:ovi = 0i64;
+    while (ovi < K_OV_OPS.len) decreases (K_OV_OPS.len - ovi) {
+        if (!(raw reaches_trap(raw listing_of(raw overflow_guard_ir(K_OV_OPS[ovi], "i8"), g_toml), "$0E")))  { exit 61i32; }
+        if (!(raw reaches_trap(raw listing_of(raw overflow_guard_ir(K_OV_OPS[ovi], "i16"), g_toml), "$0E"))) { exit 62i32; }
+        ovi = ovi + 1i64;
+    }
+
+    // Trap blocks reached from a `switch` case as well as the default, from an unconditional branch, and from a branch
+    // whose sides both trap: every jump in the listing has its label
+    string:g_labels = raw listing_of("declare void @npk_trap(i32)\n%GameState = type { i8, i8, [8 x i8] }\ndefine { i32 } @npk.g.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  switch i8 %v, label %bad [\n    i8 0, label %c0\n    i8 1, label %bad\n    i8 2, label %c1\n  ]\nbad:\n  call void @npk_trap(i32 -4102)\n  unreachable\nc0:\n  %k = icmp eq i8 %v, 9\n  br i1 %k, label %n1, label %c1\nn1:\n  br label %bad2\nbad2:\n  call void @npk_trap(i32 -4099)\n  unreachable\nc1:\n  store i8 9, ptr %s\n  br label %c2\nc2:\n  %y = load i8, ptr %s\n  %j = icmp ult i8 %y, 3\n  br i1 %j, label %b3, label %b4\nb3:\n  call void @npk_trap(i32 -4110)\n  unreachable\nb4:\n  call void @npk_trap(i32 -4111)\n  unreachable\n}\n", g_toml);
+    if ((!(raw reaches_trap(g_labels, "$06"))) || (!(raw reaches_trap(g_labels, "$03"))) ||
+        (!(raw reaches_trap(g_labels, "$0E"))) || (!(raw reaches_trap(g_labels, "$0F")))) { exit 63i32; }
+    if ((raw first_missing_label(g_labels)).len > 0i64) { exit 64i32; }
 
     exit 0i32;
 };

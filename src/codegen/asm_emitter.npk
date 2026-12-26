@@ -318,6 +318,9 @@ func:lower_single_fn = Sm83Fn(
                     });
                 }
             }
+            if ((f.blocks[bi].instrs[ii].op == LlOp.Call) && string_equals(f.blocks[bi].instrs[ii].callee, "@npk_trap")) {
+                break; // The trap routine never returns, so nothing after the call in this block can run
+            }
             ii = ii + 1i64;
         }
         bi = bi + 1i64;
