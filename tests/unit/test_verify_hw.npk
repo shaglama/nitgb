@@ -2,6 +2,7 @@
 
 mod:test_verify_hw;
 
+use "../../src/core/intern.npk".*;
 use "../../src/core/manifest.npk".*;
 use "../../src/core/span_fmt.npk".*;
 use "../../src/core/json_report.npk".*;
@@ -9,11 +10,27 @@ use "../../src/contracts/sm83_ir.npk".*;
 use "../../src/abi/frame_alloc.npk".*;
 use "../../src/codegen/sm83_mir.npk".*;
 use "../../src/codegen/asm_emitter.npk".{EmittedProgram};
+use "../../src/codegen/crt0_trampoline.npk".{emit_crt0_and_runtime_asm};
 use "../../src/verify/isr_clobber.npk".*;
 use "../../src/verify/wcet_cfg.npk".*;
 use "../../src/verify/rom0_guard.npk".*;
 use "../../src/verify/sym_audit.npk".*;
 use "../../src/verify/hw_verifier.npk".*;
+
+// `text` with the first `from` replaced by `to`; `""` if `from` isn't there, which no check below accepts as valid.
+func:swap_once = string(string:text, string:from, string:to) never fails {
+    int64:at = raw find_sub_from(text, from, 0i64);
+    if (at < 0i64) { pass ""; }
+    pass string_concat(raw slice_safe(text, 0i64, at), string_concat(to, raw slice_safe(text, at + from.len, text.len)));
+};
+
+// `asm_text` is refused with exactly one `NITGB-VERIFY-004`, and its message holds `why`.
+func:refused_once_for = bool(string:asm_text, string:why) never fails {
+    if (asm_text.len == 0i64) { pass false; }
+    List<CompilerDiag>:d = raw verify_crt0_required_parts(asm_text, "m.npk");
+    if (d.count != 1i64) { pass false; }
+    pass ((d[0i64].code == 1004i32) && d[0i64].is_error && ((raw find_sub_from(d[0i64].message, why, 0i64)) >= 0i64));
+};
 
 func:main = int32(cstring[]:_~argv) {
     // 1. NITGB-VERIFY-001: CARBON CORE v1.0 Bug #1 (`push hl / inc [hl] / pop hl / reti` clobbers `CLOB_F` without `push af`)
@@ -158,7 +175,7 @@ func:main = int32(cstring[]:_~argv) {
     drop list_push(@(fp.fn_frames), FnFrame{ llvm_name: "@v2", asm_fn_sym: "f_vbl2", root: RootKind.VBlankRoot, dag_depth: 1i32, hram_bytes: 0i32, wram_bytes: 1i32, slots: move(sl_vbl_bad) });
     if (raw verify_frame_preemption_disjoint(fp)) { exit 16i32; }
 
-    string:valid_min_asm = "SECTION \"Vec_Rst0\", ROM0[$0000]\n    ret\n    ds 7, $00\nSECTION \"Cart_Header\", ROM0[$0100]\n    nop\n    jp f_nitgb_boot\n    ds 48, $00\nf_nitgb_boot::\n    di\n    ld hl, $C000\n    ld hl, $FF8A\n    ld sp, v_stack_top\nLOAD \"HRAM_OamDma\", HRAM[$FF80]\nh_oam_dma::\n    ASSERT (h_oam_dma_end - h_oam_dma) <= 10\nENDL\n";
+    string:valid_min_asm = raw emit_crt0_and_runtime_asm(cm, "f_init", "f_update", "f_vbl", "", "", "", "", false);
     EmittedProgram:ep_min = EmittedProgram{
         asm_text: string_concat(valid_min_asm, ""),
         sm83_fns: raw list_init::<Sm83Fn>(1i64),
@@ -348,6 +365,83 @@ func:main = int32(cstring[]:_~argv) {
     if (w_stat_mid.all_passed || (w_stat_mid.diags.count == 0i64) || (w_stat_mid.diags[0i64].code != 1003i32)) {
         exit 27i32;
     }
+
+    // 10. NITGB-VERIFY-004: a valid crt0 passes, and it is refused with any one of its required parts taken out
+    string:crt0 = raw emit_crt0_and_runtime_asm(cm, "f_init", "f_update", "f_vbl", "", "", "", "", false);
+    if ((raw verify_crt0_required_parts(crt0, "m.npk")).count != 0i64) { exit 30i32; }
+
+    // 10a. Each fixed vector section and the header, left floating instead of fixed, and then twice
+    fixed string[14]:fixed_secs = [
+        "\"Vec_Rst0\", ROM0[$0000]", "\"Vec_Rst8\", ROM0[$0008]", "\"Vec_Rst16\", ROM0[$0010]", "\"Vec_Rst24\", ROM0[$0018]",
+        "\"Vec_Rst32\", ROM0[$0020]", "\"Vec_Rst40\", ROM0[$0028]", "\"Vec_Rst48\", ROM0[$0030]", "\"Vec_Rst56\", ROM0[$0038]",
+        "\"Vec_VBlank\", ROM0[$0040]", "\"Vec_Stat\", ROM0[$0048]", "\"Vec_Timer\", ROM0[$0050]", "\"Vec_Serial\", ROM0[$0058]",
+        "\"Vec_Joypad\", ROM0[$0060]", "\"Cart_Header\", ROM0[$0100]"
+    ];
+    int64:sk = 0i64;
+    while (sk < fixed_secs.len) decreases (fixed_secs.len - sk) {
+        string:sec_ln = string_concat("SECTION ", fixed_secs[sk]);
+        if (!(raw refused_once_for(raw swap_once(crt0, sec_ln, "SECTION \"Floating\", ROM0"), string_concat("Missing required fixed ROM0 section: ", sec_ln)))) { exit 31i32; }
+        if (!(raw refused_once_for(string_concat(crt0, string_concat(sec_ln, "\n")), string_concat("appears more than once: ", sec_ln)))) { exit 32i32; }
+        sk = sk + 1i64;
+    }
+
+    // 10b. The WRAM clear: gone, cut short, or run only after the stack is set
+    string:wram_clr = "    ld hl, $C000\n    ld bc, $2000\n.l_boot_clr_wram:\n    xor a\n    ld [hl+], a\n    dec bc\n    ld a, b\n    or c\n    jr nz, .l_boot_clr_wram\n";
+    string:no_wram = raw swap_once(crt0, wram_clr, "");
+    if (!(raw refused_once_for(no_wram, "doesn't clear WRAM"))) { exit 33i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "ld bc, $2000", "ld bc, $1000"), "doesn't clear WRAM"))) { exit 34i32; }
+    if (!(raw refused_once_for(raw swap_once(no_wram, "    ld sp, v_stack_top\n", string_concat("    ld sp, v_stack_top\n", wram_clr)), "doesn't clear WRAM"))) { exit 35i32; }
+
+    // 10c. The HRAM clear, the same three ways
+    string:hram_clr = "    ld hl, $FF8A\n    ld b, 117\n    xor a\n.l_boot_clr_hram:\n    ld [hl+], a\n    dec b\n    jr nz, .l_boot_clr_hram\n";
+    string:no_hram = raw swap_once(crt0, hram_clr, "");
+    if (!(raw refused_once_for(no_hram, "doesn't clear HRAM"))) { exit 36i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "ld b, 117", "ld b, 16"), "doesn't clear HRAM"))) { exit 37i32; }
+    if (!(raw refused_once_for(raw swap_once(no_hram, "    ld sp, v_stack_top\n", string_concat("    ld sp, v_stack_top\n", hram_clr)), "doesn't clear HRAM"))) { exit 38i32; }
+
+    // 10d. Both clears there, but something runs ahead of them; and a stack that is never set
+    if (!(raw refused_once_for(raw swap_once(crt0, "    di\n", "    di\n    jr .l_boot_copy_dma\n"), "and nothing else, before it sets the stack"))) { exit 39i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "    ld sp, v_stack_top\n", "    call f_early\n    ld sp, v_stack_top\n"), "and nothing else, before it sets the stack"))) { exit 40i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "    ld sp, v_stack_top\n", ""), "never sets the stack"))) { exit 41i32; }
+
+    // 10e. The DMA stub's `ASSERT`: gone, commented out, loosened, or outside the stub's `LOAD` block
+    string:dma_assert = "    ASSERT (h_oam_dma_end - h_oam_dma) <= 10\n";
+    string:no_assert = raw swap_once(crt0, dma_assert, "");
+    if (!(raw refused_once_for(no_assert, "HRAM OAM DMA stub isn't guarded by"))) { exit 42i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "    ASSERT (h_oam", "    ; ASSERT (h_oam"), "HRAM OAM DMA stub isn't guarded by"))) { exit 43i32; }
+    if (!(raw refused_once_for(raw swap_once(crt0, "h_oam_dma) <= 10", "h_oam_dma) <= 100"), "HRAM OAM DMA stub isn't guarded by"))) { exit 44i32; }
+    if (!(raw refused_once_for(string_concat(no_assert, dma_assert), "HRAM OAM DMA stub isn't guarded by"))) { exit 45i32; }
+
+    // 10f. The whole verifier passes the valid cartridge and refuses that one, for that reason alone
+    FramePlan:fp_ok = FramePlan{
+        game_state_bytes: 64i32,
+        total_hram_bytes: 0i32,
+        total_wram_frame_bytes: 0i32,
+        fits_hram: true,
+        fits_wram: true,
+        hram_sections_asm: "",
+        wram_sections_asm: "",
+        fn_frames: raw list_init::<FnFrame>(1i64),
+        root_rows: raw list_init::<RootFrameRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    EmittedProgram:ep_valid = EmittedProgram{
+        asm_text: move(crt0),
+        sm83_fns: raw list_init::<Sm83Fn>(1i64),
+        isr_wrappers: raw list_init::<Sm83Fn>(1i64),
+        source_map: raw list_init::<SourceMapRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    if (!((raw run_hw_verifier(ep_valid, cm, fp_ok, raw list_init::<CompilerDiag>(1i64), "m.npk", "m.asm")).ok)) { exit 47i32; }
+    EmittedProgram:ep_no_assert = EmittedProgram{
+        asm_text: move(no_assert),
+        sm83_fns: raw list_init::<Sm83Fn>(1i64),
+        isr_wrappers: raw list_init::<Sm83Fn>(1i64),
+        source_map: raw list_init::<SourceMapRow>(1i64),
+        diags: raw list_init::<CompilerDiag>(1i64)
+    };
+    HwVerifyReport:hv_no_assert = raw run_hw_verifier(ep_no_assert, cm, fp_ok, raw list_init::<CompilerDiag>(1i64), "m.npk", "m.asm");
+    if (hv_no_assert.ok || (hv_no_assert.diags.count != 1i64) || (hv_no_assert.diags[0i64].code != 1004i32)) { exit 46i32; }
 
     exit 0i32;
 };

@@ -9,16 +9,181 @@ use "../core/span_fmt.npk".*;
 use "../abi/frame_alloc.npk".*;
 use "../codegen/sm83_mir.npk".*;
 
-func:is_approved_fixed_rom0_section = bool(string:line) never fails {
-    if (raw str_starts(line, "SECTION \"Vec_Rst"))    { pass true; }
-    if (raw str_starts(line, "SECTION \"Vec_VBlank")) { pass true; }
-    if (raw str_starts(line, "SECTION \"Vec_Stat"))   { pass true; }
-    if (raw str_starts(line, "SECTION \"Vec_Timer"))  { pass true; }
-    if (raw str_starts(line, "SECTION \"Vec_Serial")) { pass true; }
-    if (raw str_starts(line, "SECTION \"Vec_Joypad")) { pass true; }
-    if (raw str_starts(line, "SECTION \"Cart_Header\", ROM0[$0100]")) { pass true; }
-    if (raw str_starts(line, "SECTION \"ROM0_Boot\", ROM0[$0150]"))   { pass true; }
+// Every fixed `ROM0` section of a cartridge. Each must be there exactly once, and no other fixed one may be.
+fixed string[15]:FIXED_ROM0_SECTIONS = [
+    "SECTION \"Vec_Rst0\", ROM0[$0000]",
+    "SECTION \"Vec_Rst8\", ROM0[$0008]",
+    "SECTION \"Vec_Rst16\", ROM0[$0010]",
+    "SECTION \"Vec_Rst24\", ROM0[$0018]",
+    "SECTION \"Vec_Rst32\", ROM0[$0020]",
+    "SECTION \"Vec_Rst40\", ROM0[$0028]",
+    "SECTION \"Vec_Rst48\", ROM0[$0030]",
+    "SECTION \"Vec_Rst56\", ROM0[$0038]",
+    "SECTION \"Vec_VBlank\", ROM0[$0040]",
+    "SECTION \"Vec_Stat\", ROM0[$0048]",
+    "SECTION \"Vec_Timer\", ROM0[$0050]",
+    "SECTION \"Vec_Serial\", ROM0[$0058]",
+    "SECTION \"Vec_Joypad\", ROM0[$0060]",
+    "SECTION \"Cart_Header\", ROM0[$0100]",
+    "SECTION \"ROM0_Boot\", ROM0[$0150]"
+];
+fixed int64:BOOT_SECTION_IDX = 14i64;
+
+// The start of `ROM0_Boot`, up to the first use of the stack: `di`, then the two clear loops, and nothing else.
+fixed string[2]:BOOT_ENTRY = ["f_nitgb_boot::", "di"];
+fixed string[9]:BOOT_WRAM_CLEAR = [
+    "ld hl, $C000", "ld bc, $2000", ".l_boot_clr_wram:", "xor a", "ld [hl+], a", "dec bc", "ld a, b", "or c",
+    "jr nz, .l_boot_clr_wram"
+];
+fixed string[7]:BOOT_HRAM_CLEAR = [
+    "ld hl, $FF8A", "ld b, 117", "xor a", ".l_boot_clr_hram:", "ld [hl+], a", "dec b", "jr nz, .l_boot_clr_hram"
+];
+fixed string:BOOT_SET_STACK = "ld sp, v_stack_top";
+
+fixed string:DMA_LOAD   = "LOAD \"HRAM_OamDma\", HRAM[$FF80]";
+fixed string:DMA_ASSERT = "ASSERT (h_oam_dma_end - h_oam_dma) <= 10";
+
+func:fixed_rom0_section_idx = int64(string:line) never fails {
+    int64:i = 0i64;
+    while (i < FIXED_ROM0_SECTIONS.len) decreases (FIXED_ROM0_SECTIONS.len - i) {
+        if (string_equals(line, FIXED_ROM0_SECTIONS[i])) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+// A `.asm` line without its comment and indentation.
+func:asm_code_of_line = string(string:line) never fails {
+    int64:sc = raw find_byte_from(line, 59u8, 0i64);
+    if (sc < 0i64) { pass string_concat(raw trim_ascii(line), ""); }
+    pass string_concat(raw trim_ascii(raw slice_safe(line, 0i64, sc)), "");
+};
+
+// Whether `want` stands in `have` as one unbroken run, from `at` on.
+func:lines_match_at = bool(List<string>->:have, int64:at, fixed string[]:want) never fails {
+    if ((at < 0i64) || ((at + want.len) > have.count)) { pass false; }
+    int64:i = 0i64;
+    while (i < want.len) decreases (want.len - i) {
+        if (!string_equals((<-have)[at + i], want[i])) { pass false; }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+func:lines_contain = bool(List<string>->:have, fixed string[]:want) never fails {
+    int64:at = 0i64;
+    while (at < have.count) decreases (have.count - at) {
+        if (raw lines_match_at(have, at, want)) { pass true; }
+        at = at + 1i64;
+    }
     pass false;
+};
+
+// `NITGB-VERIFY-004`: the parts of the crt0 every cartridge must have.
+//   1. Each fixed vector, header and boot section, exactly once.
+//   2. In `ROM0_Boot`, before the stack is set: `di`, the clear of `$C000..$DFFF`, the clear of `$FF8A..$FFFE`, and nothing
+//      else, so that no jump, `call` or `push` can come ahead of them.
+//   3. In the OAM DMA stub's `LOAD` block, after `h_oam_dma_end`, the `ASSERT` that bounds the stub to 10 bytes.
+// The clears are matched line by line against what `crt0_trampoline.npk` emits: another way to write them is refused.
+pub func:verify_crt0_required_parts = List<CompilerDiag>(string:asm_text, string:origin_npk) never fails {
+    List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
+    int32[15]:sec_seen = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    List<string>:pre_sp = raw list_init::<string>(24i64);
+    bool:in_boot = false;
+    bool:saw_set_stack = false;
+    int32:boot_ln = 1i32;
+    bool:in_dma = false;
+    bool:past_dma_end = false;
+    bool:saw_dma_assert = false;
+
+    int64:pos = 0i64;
+    int32:asm_ln = 1i32;
+    while (pos <= asm_text.len) decreases (asm_text.len + 1i64 - pos) {
+        int64:nl = raw find_byte_from(asm_text, 10u8, pos);
+        int64:end_p = asm_text.len;
+        if (nl >= 0i64) { end_p = nl; }
+        string:ln = raw asm_code_of_line(raw slice_safe(asm_text, pos, end_p));
+        pos = end_p + 1i64;
+
+        if (raw str_starts(ln, "SECTION ")) {
+            int64:si = raw fixed_rom0_section_idx(ln);
+            if (si >= 0i64) { sec_seen[si] = sec_seen[si] + 1i32; }
+            in_boot = (si == BOOT_SECTION_IDX);
+            if (in_boot) { boot_ln = asm_ln; }
+            in_dma = false;
+        } else {
+            if (in_boot && (!saw_set_stack) && (ln.len > 0i64)) {
+                if (string_equals(ln, BOOT_SET_STACK)) {
+                    saw_set_stack = true;
+                } else {
+                    drop list_push(@pre_sp, string_concat(ln, ""));
+                }
+            }
+            if (string_equals(ln, DMA_LOAD)) {
+                in_dma = true;
+                past_dma_end = false;
+            }
+            if (string_equals(ln, "ENDL")) { in_dma = false; }
+            if (in_dma) {
+                if (string_equals(ln, "h_oam_dma_end::")) { past_dma_end = true; }
+                if (past_dma_end && string_equals(ln, DMA_ASSERT)) { saw_dma_assert = true; }
+            }
+        }
+        asm_ln = asm_ln + 1i32;
+    }
+
+    int64:ri = 0i64;
+    while (ri < FIXED_ROM0_SECTIONS.len) decreases (FIXED_ROM0_SECTIONS.len - ri) {
+        if (sec_seen[ri] != 1i32) {
+            string:what = "NITGB-VERIFY-004: Missing required fixed ROM0 section: ";
+            if (sec_seen[ri] > 1i32) { what = "NITGB-VERIFY-004: Fixed ROM0 section appears more than once: "; }
+            drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32, string_concat(what, FIXED_ROM0_SECTIONS[ri])));
+        }
+        ri = ri + 1i64;
+    }
+
+    bool:has_wram = raw lines_contain(@pre_sp, BOOT_WRAM_CLEAR[0i64...BOOT_WRAM_CLEAR.len]);
+    bool:has_hram = raw lines_contain(@pre_sp, BOOT_HRAM_CLEAR[0i64...BOOT_HRAM_CLEAR.len]);
+    if (!saw_set_stack) {
+        drop list_push(@diags, raw make_diag(
+            1004i32, true, origin_npk, 1i32, 1i32, boot_ln,
+            string_concat("NITGB-VERIFY-004: ROM0_Boot never sets the stack with `", string_concat(BOOT_SET_STACK, "`"))
+        ));
+    }
+    if (!has_wram) {
+        drop list_push(@diags, raw make_diag(
+            1004i32, true, origin_npk, 1i32, 1i32, boot_ln,
+            "NITGB-VERIFY-004: ROM0_Boot doesn't clear WRAM ($C000..$DFFF) before it sets the stack"
+        ));
+    }
+    if (!has_hram) {
+        drop list_push(@diags, raw make_diag(
+            1004i32, true, origin_npk, 1i32, 1i32, boot_ln,
+            "NITGB-VERIFY-004: ROM0_Boot doesn't clear HRAM ($FF8A..$FFFE) before it sets the stack"
+        ));
+    }
+    if (saw_set_stack && has_wram && has_hram) {
+        int64:wram_at = BOOT_ENTRY.len;
+        int64:hram_at = wram_at + BOOT_WRAM_CLEAR.len;
+        bool:exact = (raw lines_match_at(@pre_sp, 0i64, BOOT_ENTRY[0i64...BOOT_ENTRY.len])) &&
+                     (raw lines_match_at(@pre_sp, wram_at, BOOT_WRAM_CLEAR[0i64...BOOT_WRAM_CLEAR.len])) &&
+                     (raw lines_match_at(@pre_sp, hram_at, BOOT_HRAM_CLEAR[0i64...BOOT_HRAM_CLEAR.len])) &&
+                     (pre_sp.count == (hram_at + BOOT_HRAM_CLEAR.len));
+        if (!exact) {
+            drop list_push(@diags, raw make_diag(
+                1004i32, true, origin_npk, 1i32, 1i32, boot_ln,
+                "NITGB-VERIFY-004: ROM0_Boot must run `di`, the WRAM clear and the HRAM clear, and nothing else, before it sets the stack"
+            ));
+        }
+    }
+
+    if (!saw_dma_assert) {
+        drop list_push(@diags, raw make_diag(
+            1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            string_concat("NITGB-VERIFY-004: HRAM OAM DMA stub isn't guarded by `", string_concat(DMA_ASSERT, "`"))
+        ));
+    }
+    pass diags;
 };
 
 pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
@@ -47,7 +212,7 @@ pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
 
         if (raw str_starts(ln, "SECTION ")) {
             in_header = raw str_starts(ln, "SECTION \"Cart_Header\"");
-            if (((raw find_sub_from(ln, "ROM0[$", 0i64)) >= 0i64) && (!(raw is_approved_fixed_rom0_section(ln)))) {
+            if (((raw find_sub_from(ln, "ROM0[$", 0i64)) >= 0i64) && ((raw fixed_rom0_section_idx(raw asm_code_of_line(ln))) < 0i64)) {
                 drop list_push(@diags, raw make_diag(
                     1004i32, true, origin_npk, 1i32, 1i32, asm_ln,
                     string_concat("NITGB-VERIFY-004: Unauthorized fixed-address ROM0 section overlaps vector/header space: ", ln)
