@@ -271,6 +271,7 @@ for ex in "${CARTS[@]}"; do
         -o "$WORK_TMP/rungs/$ex.gb" \
         --emit-asm "$WORK_TMP/rep_$ex/game.asm" \
         --report-dir "$WORK_TMP/rep_$ex"
+    python3 -Werror -B tests/oracles/oracle_source_map.py "$WORK_TMP/rep_$ex/source_map.json"
 done
 
 echo "[5/7] Verifying -O0 == opt -O2 byte-identical codegen determinism across all 6 Trophy Cartridges..."

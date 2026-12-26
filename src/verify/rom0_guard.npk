@@ -97,7 +97,7 @@ pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
                             int32:cbk = sm83_fns[cj].bank;
                             if ((cbk > 0i32) && (cbk != fn_bk)) {
                                 drop list_push(@diags, raw make_diag(
-                                    1006i32, true, origin_npk, sm83_fns[fi].items[ii].dbg_line, sm83_fns[fi].items[ii].dbg_col, 0i32,
+                                    1006i32, true, sm83_fns[fi].npk_file, sm83_fns[fi].items[ii].dbg_line, sm83_fns[fi].items[ii].dbg_col, 0i32,
                                     string_concat("NITGB-VERIFY-006: Direct cross-bank call from bank ", string_concat(int_to_string(fn_bk => int64),
                                     string_concat(" to ", string_concat(csym, string_concat(" in ROMX bank ", string_concat(int_to_string(cbk => int64), " without f_nitgb_bcall"))))))
                                 ));

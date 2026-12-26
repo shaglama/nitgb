@@ -8,6 +8,7 @@ use "../core/intern.npk".*;
 use "../core/mangle.npk".*;
 use "../core/manifest.npk".*;
 use "../core/span_fmt.npk".*;
+use "../core/npk_spans.npk".*;
 use "../core/json_report.npk".*;
 use "../contracts/sm83_ir.npk".*;
 use "../contracts/abi_nitgb.npk".*;
@@ -199,6 +200,20 @@ func:find_unbound_ssa_in_instr = string(FnFrame:ff, LlInstr:ins) never fails {
     pass "";
 };
 
+// `npkc` emits no `!dbg` today, so every item arrives at the reader's default 1:1, where no instruction can really be
+// (a file opens with its `mod:` line). Those items get their function's declaration; a real `!dbg` line is kept.
+func:stamp_fn_span = NIL(List<Sm83Item>->:items, int32:line, int32:col) never fails {
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        if (((<-items)[i].dbg_line == 1i32) && ((<-items)[i].dbg_col == 1i32)) {
+            (<-items)[i].dbg_line = line;
+            (<-items)[i].dbg_col  = col;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
 func:lower_single_fn = Sm83Fn(
     LlFn:f,
     FnFrame:ff,
@@ -208,7 +223,7 @@ func:lower_single_fn = Sm83Fn(
     List<LlGlobal>:globals,
     List<FnAbiSig>:abi_sigs,
     BankPlan:bp,
-    string:npk_file,
+    NpkSpan:span,
     List<CompilerDiag>->:diags
 ) never fails {
     List<Sm83Item>:items = raw list_init::<Sm83Item>(64i64);
@@ -282,7 +297,7 @@ func:lower_single_fn = Sm83Fn(
                 drop list_push(diags, CompilerDiag{
                     code: 2002i32,
                     is_error: true,
-                    file_path: string_concat(npk_file, ""),
+                    file_path: string_concat(span.file, ""),
                     line: f.blocks[bi].instrs[ii].dbg_line,
                     col: f.blocks[bi].instrs[ii].dbg_col,
                     asm_line: 0i32,
@@ -310,7 +325,7 @@ func:lower_single_fn = Sm83Fn(
                     drop list_push(diags, CompilerDiag{
                         code: 2002i32,
                         is_error: true,
-                        file_path: string_concat(npk_file, ""),
+                        file_path: string_concat(span.file, ""),
                         line: f.blocks[bi].instrs[ii].dbg_line,
                         col: f.blocks[bi].instrs[ii].dbg_col,
                         asm_line: 0i32,
@@ -325,6 +340,7 @@ func:lower_single_fn = Sm83Fn(
 
     List<Sm83Item>:coal = raw coalesce_sm83_items(items);
     List<Sm83Item>:rel_items = raw relax_branches_monotone(coal);
+    drop stamp_fn_span(@rel_items, span.line, span.col);
     string:sec_nm = string_concat("Code_", ff.asm_fn_sym);
 
     pass Sm83Fn{
@@ -336,9 +352,26 @@ func:lower_single_fn = Sm83Fn(
         root: ff.root,
         is_isr_wrapper: false,
         vector_hex: "",
-        npk_file: string_concat(npk_file, ""),
+        npk_file: string_concat(span.file, ""),
         items: move(rel_items)
     };
+};
+
+// An ISR wrapper is generated, so its own `push`, `call` and `reti` point at the hook they were generated for.
+func:isr_wrapper_with_span = Sm83Fn(
+    RootKind:rk,
+    string:vec_hex,
+    string:wrapper_sym,
+    string:sec_name,
+    Sm83Fn:target_fn,
+    uint8:transitive_clob,
+    bool:inline_single_bb_leaf,
+    bool:sets_vblank_done,
+    NpkSpan:span
+) never fails {
+    Sm83Fn:w = raw build_isr_wrapper_fn(rk, vec_hex, wrapper_sym, sec_name, target_fn, transitive_clob, inline_single_bb_leaf, sets_vblank_done, span.file);
+    drop stamp_fn_span(@(w.items), span.line, span.col);
+    pass w;
 };
 
 func:is_single_block_leaf = bool(Sm83Fn:sf) never fails {
@@ -427,7 +460,8 @@ pub func:emit_sm83_program = EmittedProgram(
     CallGraph:cg,
     FramePlan:fp,
     List<FnAbiSig>:abi_sigs,
-    BankPlan:bp
+    BankPlan:bp,
+    List<NpkSource>:srcs
 ) never fails {
     // 1. Lower every reachable function to `Sm83Fn`
     List<Sm83Fn>:raw_fns = raw list_init::<Sm83Fn>(m.fns.count + 1i64);
@@ -445,7 +479,7 @@ pub func:emit_sm83_program = EmittedProgram(
                 m.globals,
                 abi_sigs,
                 bp,
-                m.source_file,
+                raw npk_span_of_fn(srcs, m.fns[fi].llvm_name, m.source_file),
                 @emit_diags
             ));
         }
@@ -477,7 +511,7 @@ pub func:emit_sm83_program = EmittedProgram(
         if (si >= 0i32) {
             uint8:tc = raw fn_direct_clobber(fns[si => int64]);
             isr_vbl_sym = "f_nitgb_isr_vblank";
-            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.VBlankRoot, "$0040", isr_vbl_sym, "ROM0_Isr_VBlank", fns[si => int64], tc, false, true, m.source_file));
+            drop list_push(@isrs, raw isr_wrapper_with_span(RootKind.VBlankRoot, "$0040", isr_vbl_sym, "ROM0_Isr_VBlank", fns[si => int64], tc, false, true, raw npk_span_of_fn(srcs, fns[si => int64].llvm_name, m.source_file)));
         }
     }
     if (cg.idx_stat >= 0i32) {
@@ -486,7 +520,7 @@ pub func:emit_sm83_program = EmittedProgram(
             uint8:tc2 = raw fn_direct_clobber(fns[si2 => int64]);
             bool:inl2 = raw is_single_block_leaf(fns[si2 => int64]);
             isr_sta_sym = "f_nitgb_isr_stat";
-            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.StatRoot, "$0048", isr_sta_sym, "ROM0_Isr_Stat", fns[si2 => int64], tc2, inl2, false, m.source_file));
+            drop list_push(@isrs, raw isr_wrapper_with_span(RootKind.StatRoot, "$0048", isr_sta_sym, "ROM0_Isr_Stat", fns[si2 => int64], tc2, inl2, false, raw npk_span_of_fn(srcs, fns[si2 => int64].llvm_name, m.source_file)));
         }
     }
     if (cg.idx_timer >= 0i32) {
@@ -495,7 +529,7 @@ pub func:emit_sm83_program = EmittedProgram(
             uint8:tc3 = raw fn_direct_clobber(fns[si3 => int64]);
             bool:inl3 = raw is_single_block_leaf(fns[si3 => int64]);
             isr_tim_sym = "f_nitgb_isr_timer";
-            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.TimerRoot, "$0050", isr_tim_sym, "ROM0_Isr_Timer", fns[si3 => int64], tc3, inl3, false, m.source_file));
+            drop list_push(@isrs, raw isr_wrapper_with_span(RootKind.TimerRoot, "$0050", isr_tim_sym, "ROM0_Isr_Timer", fns[si3 => int64], tc3, inl3, false, raw npk_span_of_fn(srcs, fns[si3 => int64].llvm_name, m.source_file)));
         }
     }
     if (cg.idx_serial >= 0i32) {
@@ -503,7 +537,7 @@ pub func:emit_sm83_program = EmittedProgram(
         if (si4 >= 0i32) {
             uint8:tc4 = raw fn_direct_clobber(fns[si4 => int64]);
             isr_ser_sym = "f_nitgb_isr_serial";
-            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.SerialJoyRoot, "$0058", isr_ser_sym, "ROM0_Isr_Serial", fns[si4 => int64], tc4, false, false, m.source_file));
+            drop list_push(@isrs, raw isr_wrapper_with_span(RootKind.SerialJoyRoot, "$0058", isr_ser_sym, "ROM0_Isr_Serial", fns[si4 => int64], tc4, false, false, raw npk_span_of_fn(srcs, fns[si4 => int64].llvm_name, m.source_file)));
         }
     }
     if (cg.idx_joypad >= 0i32) {
@@ -511,7 +545,7 @@ pub func:emit_sm83_program = EmittedProgram(
         if (si5 >= 0i32) {
             uint8:tc5 = raw fn_direct_clobber(fns[si5 => int64]);
             isr_joy_sym = "f_nitgb_isr_joypad";
-            drop list_push(@isrs, raw build_isr_wrapper_fn(RootKind.SerialJoyRoot, "$0060", isr_joy_sym, "ROM0_Isr_Joypad", fns[si5 => int64], tc5, false, false, m.source_file));
+            drop list_push(@isrs, raw isr_wrapper_with_span(RootKind.SerialJoyRoot, "$0060", isr_joy_sym, "ROM0_Isr_Joypad", fns[si5 => int64], tc5, false, false, raw npk_span_of_fn(srcs, fns[si5 => int64].llvm_name, m.source_file)));
         }
     }
 

@@ -41,7 +41,7 @@ To guarantee byte-identical `.gb` outputs and post-link bank verification across
 - Immediately after linking, `driver/pipeline.npk` reads `<cart.sym>` (`BANK:ADDR NAME`) and runs `audit_postlink_sym_cross_bank_calls` (`NITGB-VERIFY-006`) to confirm from the linker's placed symbol addresses that no function makes a direct `call` or `jp` across distinct `ROMX` banks without routing through `f_nitgb_bcall`.
 
 ### 2.3 Diagnostic Span Remapping & Exit Codes (`driver/diag_remap.npk`)
-- Lines matching `FILE:LINE:COLUMN: (error|warning): TEXT` are remapped through `SourceMapV1` back to `.npk` `FILE:LINE:COLUMN` spans (annotating `[asm line L, section S]`).
+- Lines matching `FILE:LINE:COLUMN: (error|warning): TEXT` are remapped through `SourceMapV1` back to `.npk` `FILE:LINE:COLUMN` spans, today the declaration of the function (annotating `[asm line L, section S]`).
 - Unlocated `error: TEXT` lines, leading-space source-snippet continuation lines, and final summary lines (`N errors, so there's no ROM`) return `matched == false` from `parse_nitsm83_diag_line` and pass through verbatim to stderr.
 - Exit codes preserve `nitsm83`'s classification: `0` = ROM built; `1` = source or missing-include error; `2` = CLI usage error; `3` = output file write failure; `>= 10` = internal tool fault.
 
