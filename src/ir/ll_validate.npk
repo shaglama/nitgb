@@ -19,7 +19,7 @@ use "../abi/callgraph.npk".*;
 use "./ll_lexer.npk".*;
 use "./ll_globals.npk".*;
 use "./ll_reader.npk".*;
-use "./ll_narrow.npk".{block_is_trap_only};
+use "./ll_narrow.npk".{block_is_trap_only, overflow_bit_callee};
 
 struct:ValRange = {
     bool:known;
@@ -244,33 +244,23 @@ func:find_bb_idx = int32(LlFn:f, string:lbl) never fails {
     pass -1i32;
 };
 
-func:bb_non_trap_succs = List<string>(LlBlock:bb, List<string>:trap_bbs) never fails {
+func:bb_succs = List<string>(LlBlock:bb) never fails {
     List<string>:out = raw list_init::<string>(4i64);
     if (bb.instrs.count == 0i64) { pass out; }
     int64:ti = bb.instrs.count - 1i64;
     LlOp:op = bb.instrs[ti].op;
     if (op == LlOp.Br) {
-        if (!(raw list_contains_str(trap_bbs, bb.instrs[ti].callee))) {
-            discard(raw push_unique_str(@out, bb.instrs[ti].callee));
-        }
+        discard(raw push_unique_str(@out, bb.instrs[ti].callee));
     } else {
         if (op == LlOp.CondBr) {
-            if (!(raw list_contains_str(trap_bbs, bb.instrs[ti].callee))) {
-                discard(raw push_unique_str(@out, bb.instrs[ti].callee));
-            }
-            if (!(raw list_contains_str(trap_bbs, bb.instrs[ti].false_bb))) {
-                discard(raw push_unique_str(@out, bb.instrs[ti].false_bb));
-            }
+            discard(raw push_unique_str(@out, bb.instrs[ti].callee));
+            discard(raw push_unique_str(@out, bb.instrs[ti].false_bb));
         } else {
             if (op == LlOp.Switch) {
-                if (!(raw list_contains_str(trap_bbs, bb.instrs[ti].false_bb))) {
-                    discard(raw push_unique_str(@out, bb.instrs[ti].false_bb));
-                }
+                discard(raw push_unique_str(@out, bb.instrs[ti].false_bb));
                 int64:si = 0i64;
                 while (si < bb.instrs[ti].sw_arms.count) decreases (bb.instrs[ti].sw_arms.count - si) {
-                    if (!(raw list_contains_str(trap_bbs, bb.instrs[ti].sw_arms[si].target_bb))) {
-                        discard(raw push_unique_str(@out, bb.instrs[ti].sw_arms[si].target_bb));
-                    }
+                    discard(raw push_unique_str(@out, bb.instrs[ti].sw_arms[si].target_bb));
                     si = si + 1i64;
                 }
             }
@@ -279,16 +269,14 @@ func:bb_non_trap_succs = List<string>(LlBlock:bb, List<string>:trap_bbs) never f
     pass out;
 };
 
-// Returns true iff `target_lbl` is reachable from `start_lbl` in `f` (skipping `trap_bbs`) without visiting `avoid_lbl`.
+// Returns true iff `target_lbl` is reachable from `start_lbl` in `f` without visiting `avoid_lbl`.
 func:cfg_can_reach_avoiding = bool(
     LlFn:f,
-    List<string>:trap_bbs,
     string:start_lbl,
     string:target_lbl,
     string:avoid_lbl
 ) never fails {
     if ((start_lbl.len == 0i64) || (target_lbl.len == 0i64)) { pass false; }
-    if (raw list_contains_str(trap_bbs, start_lbl)) { pass false; }
     if ((avoid_lbl.len > 0i64) && string_equals(start_lbl, avoid_lbl)) { pass false; }
     if ((raw find_bb_idx(f, start_lbl)) < 0i32) { pass false; }
     if (string_equals(start_lbl, target_lbl)) { pass true; }
@@ -301,7 +289,7 @@ func:cfg_can_reach_avoiding = bool(
         int32:bidx = raw find_bb_idx(f, wl[head]);
         head = head + 1i64;
         if (bidx >= 0i32) {
-            List<string>:succs = raw bb_non_trap_succs(f.blocks[bidx => int64], trap_bbs);
+            List<string>:succs = raw bb_succs(f.blocks[bidx => int64]);
             int64:si = 0i64;
             while (si < succs.count) decreases (succs.count - si) {
                 string:nx = string_concat(succs[si], "");
@@ -316,10 +304,9 @@ func:cfg_can_reach_avoiding = bool(
     pass false;
 };
 
-// Verifies that EVERY non-trap CFG predecessor of `hdr_lbl` in `f` is either `pre_lbl` or `latch_lbl`.
+// Verifies that EVERY CFG predecessor of `hdr_lbl` in `f` is either `pre_lbl` or `latch_lbl`.
 func:hdr_has_only_two_cfg_preds = bool(
     LlFn:f,
-    List<string>:trap_bbs,
     string:hdr_lbl,
     string:pre_lbl,
     string:latch_lbl
@@ -330,17 +317,15 @@ func:hdr_has_only_two_cfg_preds = bool(
     bool:saw_latch = false;
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            List<string>:succs = raw bb_non_trap_succs(f.blocks[bi], trap_bbs);
-            if (raw list_contains_str(succs, hdr_lbl)) {
-                if (string_equals(f.blocks[bi].label, pre_lbl)) {
-                    saw_pre = true;
+        List<string>:succs = raw bb_succs(f.blocks[bi]);
+        if (raw list_contains_str(succs, hdr_lbl)) {
+            if (string_equals(f.blocks[bi].label, pre_lbl)) {
+                saw_pre = true;
+            } else {
+                if (string_equals(f.blocks[bi].label, latch_lbl)) {
+                    saw_latch = true;
                 } else {
-                    if (string_equals(f.blocks[bi].label, latch_lbl)) {
-                        saw_latch = true;
-                    } else {
-                        pass false;
-                    }
+                    pass false;
                 }
             }
         }
@@ -365,71 +350,67 @@ func:invert_cmp_pred = CmpPred(CmpPred:p) never fails {
     pass CmpPred.Ne;
 };
 
-func:find_induction_step = int64(LlFn:f, List<string>:trap_bbs, string:phi_sym, string:step_sym) never fails {
+func:find_induction_step = int64(LlFn:f, string:phi_sym, string:step_sym) never fails {
     string:target_sym = string_concat(step_sym, "");
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                if ((f.blocks[bi].instrs[ii].op == LlOp.ExtractValue) &&
-                    (f.blocks[bi].instrs[ii].gep_const_off == 0i32) &&
-                    string_equals(f.blocks[bi].instrs[ii].dst, target_sym) &&
-                    (f.blocks[bi].instrs[ii].a.kind == OpKind.Reg)) {
-                    target_sym = string_concat(f.blocks[bi].instrs[ii].a.sym, "");
-                }
-                ii = ii + 1i64;
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            if ((f.blocks[bi].instrs[ii].op == LlOp.ExtractValue) &&
+                (f.blocks[bi].instrs[ii].gep_const_off == 0i32) &&
+                string_equals(f.blocks[bi].instrs[ii].dst, target_sym) &&
+                (f.blocks[bi].instrs[ii].a.kind == OpKind.Reg)) {
+                target_sym = string_concat(f.blocks[bi].instrs[ii].a.sym, "");
             }
+            ii = ii + 1i64;
         }
         bi = bi + 1i64;
     }
 
     bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                if (string_equals(f.blocks[bi].instrs[ii].dst, target_sym)) {
-                    LlOp:op = f.blocks[bi].instrs[ii].op;
-                    if (op == LlOp.Add) {
-                        if ((f.blocks[bi].instrs[ii].a.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].a.sym, phi_sym) &&
-                            (f.blocks[bi].instrs[ii].b.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].b.out_of_i16_range)) {
-                            int64:c1 = f.blocks[bi].instrs[ii].b.imm => int64;
-                            if ((c1 >= -16384i64) && (c1 <= 16384i64)) { pass c1; }
-                        }
-                        if ((f.blocks[bi].instrs[ii].b.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].b.sym, phi_sym) &&
-                            (f.blocks[bi].instrs[ii].a.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].a.out_of_i16_range)) {
-                            int64:c2 = f.blocks[bi].instrs[ii].a.imm => int64;
-                            if ((c2 >= -16384i64) && (c2 <= 16384i64)) { pass c2; }
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            if (string_equals(f.blocks[bi].instrs[ii].dst, target_sym)) {
+                LlOp:op = f.blocks[bi].instrs[ii].op;
+                if (op == LlOp.Add) {
+                    if ((f.blocks[bi].instrs[ii].a.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].a.sym, phi_sym) &&
+                        (f.blocks[bi].instrs[ii].b.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].b.out_of_i16_range)) {
+                        int64:c1 = f.blocks[bi].instrs[ii].b.imm => int64;
+                        if ((c1 >= -16384i64) && (c1 <= 16384i64)) { pass c1; }
+                    }
+                    if ((f.blocks[bi].instrs[ii].b.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].b.sym, phi_sym) &&
+                        (f.blocks[bi].instrs[ii].a.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].a.out_of_i16_range)) {
+                        int64:c2 = f.blocks[bi].instrs[ii].a.imm => int64;
+                        if ((c2 >= -16384i64) && (c2 <= 16384i64)) { pass c2; }
+                    }
+                }
+                if (op == LlOp.Sub) {
+                    if ((f.blocks[bi].instrs[ii].a.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].a.sym, phi_sym) &&
+                        (f.blocks[bi].instrs[ii].b.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].b.out_of_i16_range)) {
+                        int64:c3 = 0i64 - (f.blocks[bi].instrs[ii].b.imm => int64);
+                        if ((c3 >= -16384i64) && (c3 <= 16384i64)) { pass c3; }
+                    }
+                }
+                if ((op == LlOp.Call) && (f.blocks[bi].instrs[ii].call_args.count >= 2i64)) {
+                    string:cal = string_concat(f.blocks[bi].instrs[ii].callee, "");
+                    LlOperand:ca = raw copy_operand(f.blocks[bi].instrs[ii].call_args[0i64]);
+                    LlOperand:cb = raw copy_operand(f.blocks[bi].instrs[ii].call_args[1i64]);
+                    if (raw str_starts(cal, "@llvm.sadd.with.overflow.") || raw str_starts(cal, "@llvm.uadd.with.overflow.")) {
+                        if ((ca.kind == OpKind.Reg) && string_equals(ca.sym, phi_sym) && (cb.kind == OpKind.Imm) && (!cb.out_of_i16_range)) {
+                            int64:c4 = cb.imm => int64;
+                            if ((c4 >= -16384i64) && (c4 <= 16384i64)) { pass c4; }
                         }
                     }
-                    if (op == LlOp.Sub) {
-                        if ((f.blocks[bi].instrs[ii].a.kind == OpKind.Reg) && string_equals(f.blocks[bi].instrs[ii].a.sym, phi_sym) &&
-                            (f.blocks[bi].instrs[ii].b.kind == OpKind.Imm) && (!f.blocks[bi].instrs[ii].b.out_of_i16_range)) {
-                            int64:c3 = 0i64 - (f.blocks[bi].instrs[ii].b.imm => int64);
-                            if ((c3 >= -16384i64) && (c3 <= 16384i64)) { pass c3; }
-                        }
-                    }
-                    if ((op == LlOp.Call) && (f.blocks[bi].instrs[ii].call_args.count >= 2i64)) {
-                        string:cal = string_concat(f.blocks[bi].instrs[ii].callee, "");
-                        LlOperand:ca = raw copy_operand(f.blocks[bi].instrs[ii].call_args[0i64]);
-                        LlOperand:cb = raw copy_operand(f.blocks[bi].instrs[ii].call_args[1i64]);
-                        if (raw str_starts(cal, "@llvm.sadd.with.overflow.") || raw str_starts(cal, "@llvm.uadd.with.overflow.")) {
-                            if ((ca.kind == OpKind.Reg) && string_equals(ca.sym, phi_sym) && (cb.kind == OpKind.Imm) && (!cb.out_of_i16_range)) {
-                                int64:c4 = cb.imm => int64;
-                                if ((c4 >= -16384i64) && (c4 <= 16384i64)) { pass c4; }
-                            }
-                        }
-                        if (raw str_starts(cal, "@llvm.ssub.with.overflow.") || raw str_starts(cal, "@llvm.usub.with.overflow.")) {
-                            if ((ca.kind == OpKind.Reg) && string_equals(ca.sym, phi_sym) && (cb.kind == OpKind.Imm) && (!cb.out_of_i16_range)) {
-                                int64:c5 = 0i64 - (cb.imm => int64);
-                                if ((c5 >= -16384i64) && (c5 <= 16384i64)) { pass c5; }
-                            }
+                    if (raw str_starts(cal, "@llvm.ssub.with.overflow.") || raw str_starts(cal, "@llvm.usub.with.overflow.")) {
+                        if ((ca.kind == OpKind.Reg) && string_equals(ca.sym, phi_sym) && (cb.kind == OpKind.Imm) && (!cb.out_of_i16_range)) {
+                            int64:c5 = 0i64 - (cb.imm => int64);
+                            if ((c5 >= -16384i64) && (c5 <= 16384i64)) { pass c5; }
                         }
                     }
                 }
-                ii = ii + 1i64;
             }
+            ii = ii + 1i64;
         }
         bi = bi + 1i64;
     }
@@ -437,26 +418,23 @@ func:find_induction_step = int64(LlFn:f, List<string>:trap_bbs, string:phi_sym, 
 };
 
 // Evaluates a bounded loop induction `phi` ONLY when CFG dominance and branch latch/exit topology are verified (`A1`):
-//   1. `hdr_lbl` has exactly two non-trap CFG predecessors `{ pre_lbl, latch_lbl }` and dominates `latch_lbl`.
+//   1. `hdr_lbl` has exactly two CFG predecessors `{ pre_lbl, latch_lbl }` and dominates `latch_lbl`.
 //   2. Exactly one arm of `hdr_lbl`'s `CondBr` reaches `latch_lbl` without re-entering `hdr_lbl`, while the other
 //      (exiting) arm CANNOT reach `latch_lbl` without re-entering `hdr_lbl` via `pre_lbl -> hdr_lbl`.
 func:try_eval_induction_phi = ValRange(
     LlFn:f,
     LlBlock:bb,
     LlInstr:phi_ins,
-    List<string>:trap_bbs,
     List<RegRangeEntry>->:env
 ) never fails {
     if (f.blocks.count == 0i64) { pass (raw rng_unknown()); }
     List<PhiIncoming>:edges = raw list_init::<PhiIncoming>(4i64);
     int64:pi = 0i64;
     while (pi < phi_ins.phi_in.count) decreases (phi_ins.phi_in.count - pi) {
-        if (!(raw list_contains_str(trap_bbs, phi_ins.phi_in[pi].pred_bb))) {
-            drop list_push(@edges, PhiIncoming{
-                val: raw copy_operand(phi_ins.phi_in[pi].val),
-                pred_bb: string_concat(phi_ins.phi_in[pi].pred_bb, "")
-            });
-        }
+        drop list_push(@edges, PhiIncoming{
+            val: raw copy_operand(phi_ins.phi_in[pi].val),
+            pred_bb: string_concat(phi_ins.phi_in[pi].pred_bb, "")
+        });
         pi = pi + 1i64;
     }
     if (edges.count != 2i64) { pass (raw rng_unknown()); }
@@ -466,7 +444,7 @@ func:try_eval_induction_phi = ValRange(
     string:pre_lbl = "";
     string:latch_lbl = "";
     if (edges[1i64].val.kind == OpKind.Reg) {
-        step = raw find_induction_step(f, trap_bbs, phi_ins.dst, edges[1i64].val.sym);
+        step = raw find_induction_step(f, phi_ins.dst, edges[1i64].val.sym);
         if (step != 0i64) {
             init_rng = raw eval_operand_range(edges[0i64].val, env);
             pre_lbl = string_concat(edges[0i64].pred_bb, "");
@@ -474,7 +452,7 @@ func:try_eval_induction_phi = ValRange(
         }
     }
     if ((step == 0i64) && (edges[0i64].val.kind == OpKind.Reg)) {
-        step = raw find_induction_step(f, trap_bbs, phi_ins.dst, edges[0i64].val.sym);
+        step = raw find_induction_step(f, phi_ins.dst, edges[0i64].val.sym);
         if (step != 0i64) {
             init_rng = raw eval_operand_range(edges[1i64].val, env);
             pre_lbl = string_concat(edges[1i64].pred_bb, "");
@@ -486,16 +464,16 @@ func:try_eval_induction_phi = ValRange(
     }
 
     string:hdr_lbl = string_concat(bb.label, "");
-    if (!(raw hdr_has_only_two_cfg_preds(f, trap_bbs, hdr_lbl, pre_lbl, latch_lbl))) {
+    if (!(raw hdr_has_only_two_cfg_preds(f, hdr_lbl, pre_lbl, latch_lbl))) {
         pass (raw rng_unknown());
     }
 
     // Verify `hdr_lbl` dominates `latch_lbl` from function entry `f.blocks[0]`
     string:entry_lbl = string_concat(f.blocks[0i64].label, "");
-    if (!(raw cfg_can_reach_avoiding(f, trap_bbs, entry_lbl, hdr_lbl, ""))) {
+    if (!(raw cfg_can_reach_avoiding(f, entry_lbl, hdr_lbl, ""))) {
         pass (raw rng_unknown());
     }
-    if ((!string_equals(hdr_lbl, latch_lbl)) && (raw cfg_can_reach_avoiding(f, trap_bbs, entry_lbl, latch_lbl, hdr_lbl))) {
+    if ((!string_equals(hdr_lbl, latch_lbl)) && (raw cfg_can_reach_avoiding(f, entry_lbl, latch_lbl, hdr_lbl))) {
         pass (raw rng_unknown());
     }
 
@@ -507,9 +485,6 @@ func:try_eval_induction_phi = ValRange(
     string:cond_sym = string_concat(bb.instrs[t_idx].a.sym, "");
     string:t_lbl = string_concat(bb.instrs[t_idx].callee, "");
     string:f_lbl = string_concat(bb.instrs[t_idx].false_bb, "");
-    if ((raw list_contains_str(trap_bbs, t_lbl)) || (raw list_contains_str(trap_bbs, f_lbl))) {
-        pass (raw rng_unknown());
-    }
 
     // Check which branch reaches `latch_lbl` without re-entering `hdr_lbl`, and ensure the exiting branch leaves!
     bool:true_reaches_latch = false;
@@ -518,8 +493,8 @@ func:try_eval_induction_phi = ValRange(
         true_reaches_latch  = string_equals(t_lbl, hdr_lbl);
         false_reaches_latch = string_equals(f_lbl, hdr_lbl);
     } else {
-        true_reaches_latch  = (!string_equals(t_lbl, hdr_lbl)) && (raw cfg_can_reach_avoiding(f, trap_bbs, t_lbl, latch_lbl, hdr_lbl));
-        false_reaches_latch = (!string_equals(f_lbl, hdr_lbl)) && (raw cfg_can_reach_avoiding(f, trap_bbs, f_lbl, latch_lbl, hdr_lbl));
+        true_reaches_latch  = (!string_equals(t_lbl, hdr_lbl)) && (raw cfg_can_reach_avoiding(f, t_lbl, latch_lbl, hdr_lbl));
+        false_reaches_latch = (!string_equals(f_lbl, hdr_lbl)) && (raw cfg_can_reach_avoiding(f, f_lbl, latch_lbl, hdr_lbl));
     }
     if (true_reaches_latch == false_reaches_latch) {
         // Both branches reach the latch (e.g. `if (i < 10) { ... } i = i + 1000;`) OR neither reaches the latch!
@@ -603,7 +578,6 @@ func:try_eval_induction_phi = ValRange(
 func:eval_instr_status_zero = bool(
     LlModule:m,
     LlInstr:ins,
-    List<string>:trap_bbs,
     List<RegRangeEntry>->:env,
     List<string>:status_zero_regs,
     List<FnRangeSummary>->:summaries
@@ -642,11 +616,9 @@ func:eval_instr_status_zero = bool(
         bool:any_e = false;
         int64:pi = 0i64;
         while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-            if (!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) {
-                any_e = true;
-                if (!(raw operand_is_status_zero(ins.phi_in[pi].val, status_zero_regs))) {
-                    pass false;
-                }
+            any_e = true;
+            if (!(raw operand_is_status_zero(ins.phi_in[pi].val, status_zero_regs))) {
+                pass false;
             }
             pi = pi + 1i64;
         }
@@ -660,7 +632,6 @@ func:eval_instr_range = ValRange(
     LlFn:f,
     LlBlock:bb,
     LlInstr:ins,
-    List<string>:trap_bbs,
     List<RegRangeEntry>->:env,
     List<string>:status_zero_regs,
     List<FnRangeSummary>->:summaries
@@ -773,20 +744,18 @@ func:eval_instr_range = ValRange(
         if (ins.dst_bits == 0i32)  { pass (raw rng_exact(0i64)); }
         if (ins.dst_bits <= 8i32)  { pass (raw rng_span(-128i64, 255i64)); }
         if (ins.dst_bits == 16i32) { pass (raw rng_span(-32768i64, 65535i64)); }
-        ValRange:ind = raw try_eval_induction_phi(f, bb, ins, trap_bbs, env);
+        ValRange:ind = raw try_eval_induction_phi(f, bb, ins, env);
         if (ind.known) { pass ind; }
         bool:any_edge = false;
         ValRange:acc = raw rng_unknown();
         int64:pi = 0i64;
         while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-            if (!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) {
-                ValRange:er = raw eval_operand_range(ins.phi_in[pi].val, env);
-                if (!any_edge) {
-                    acc = er;
-                    any_edge = true;
-                } else {
-                    acc = raw rng_join(acc, er);
-                }
+            ValRange:er = raw eval_operand_range(ins.phi_in[pi].val, env);
+            if (!any_edge) {
+                acc = er;
+                any_edge = true;
+            } else {
+                acc = raw rng_join(acc, er);
             }
             pi = pi + 1i64;
         }
@@ -830,7 +799,6 @@ func:eval_instr_range = ValRange(
 
 func:seed_live_from_instr = NIL(
     LlInstr:ins,
-    List<string>:trap_bbs,
     List<string>->:all_defs,
     List<string>->:used_anywhere,
     List<string>->:live_regs
@@ -850,10 +818,8 @@ func:seed_live_from_instr = NIL(
     }
     int64:pi = 0i64;
     while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-        if (!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) {
-            if (ins.phi_in[pi].val.kind == OpKind.Reg) {
-                discard(raw push_unique_str(used_anywhere, ins.phi_in[pi].val.sym));
-            }
+        if (ins.phi_in[pi].val.kind == OpKind.Reg) {
+            discard(raw push_unique_str(used_anywhere, ins.phi_in[pi].val.sym));
         }
         pi = pi + 1i64;
     }
@@ -863,9 +829,7 @@ func:seed_live_from_instr = NIL(
         is_root_sink = true;
     }
     if (ins.op == LlOp.CondBr) {
-        bool:tt = raw list_contains_str(trap_bbs, ins.callee);
-        bool:ft = raw list_contains_str(trap_bbs, ins.false_bb);
-        if (tt == ft) { is_root_sink = true; }
+        is_root_sink = true;
     }
     if (ins.op == LlOp.Call) {
         if ((!(raw is_ignored_meta_call(ins.callee))) && (!(raw is_pure_val_intrinsic(ins.callee)))) {
@@ -889,7 +853,6 @@ func:seed_live_from_instr = NIL(
 
 func:prop_live_from_instr = bool(
     LlInstr:ins2,
-    List<string>:trap_bbs,
     List<string>->:live_regs
 ) never fails {
     bool:changed = false;
@@ -912,10 +875,8 @@ func:prop_live_from_instr = bool(
         }
         int64:cp2 = 0i64;
         while (cp2 < ins2.phi_in.count) decreases (ins2.phi_in.count - cp2) {
-            if (!(raw list_contains_str(trap_bbs, ins2.phi_in[cp2].pred_bb))) {
-                if (ins2.phi_in[cp2].val.kind == OpKind.Reg) {
-                    if (raw push_unique_str(live_regs, ins2.phi_in[cp2].val.sym)) { changed = true; }
-                }
+            if (ins2.phi_in[cp2].val.kind == OpKind.Reg) {
+                if (raw push_unique_str(live_regs, ins2.phi_in[cp2].val.sym)) { changed = true; }
             }
             cp2 = cp2 + 1i64;
         }
@@ -923,19 +884,17 @@ func:prop_live_from_instr = bool(
     pass changed;
 };
 
-func:compute_fn_live_regs = List<string>(LlFn:f, List<string>:trap_bbs) never fails {
+func:compute_fn_live_regs = List<string>(LlFn:f) never fails {
     List<string>:all_defs = raw list_init::<string>(32i64);
     List<string>:used_anywhere = raw list_init::<string>(32i64);
     List<string>:live_regs = raw list_init::<string>(32i64);
 
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                drop seed_live_from_instr(f.blocks[bi].instrs[ii], trap_bbs, @all_defs, @used_anywhere, @live_regs);
-                ii = ii + 1i64;
-            }
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            drop seed_live_from_instr(f.blocks[bi].instrs[ii], @all_defs, @used_anywhere, @live_regs);
+            ii = ii + 1i64;
         }
         bi = bi + 1i64;
     }
@@ -955,14 +914,12 @@ func:compute_fn_live_regs = List<string>(LlFn:f, List<string>:trap_bbs) never fa
         changed = false;
         int64:b2 = 0i64;
         while (b2 < f.blocks.count) decreases (f.blocks.count - b2) {
-            if (!(raw list_contains_str(trap_bbs, f.blocks[b2].label))) {
-                int64:i2 = 0i64;
-                while (i2 < f.blocks[b2].instrs.count) decreases (f.blocks[b2].instrs.count - i2) {
-                    if (raw prop_live_from_instr(f.blocks[b2].instrs[i2], trap_bbs, @live_regs)) {
-                        changed = true;
-                    }
-                    i2 = i2 + 1i64;
+            int64:i2 = 0i64;
+            while (i2 < f.blocks[b2].instrs.count) decreases (f.blocks[b2].instrs.count - i2) {
+                if (raw prop_live_from_instr(f.blocks[b2].instrs[i2], @live_regs)) {
+                    changed = true;
                 }
+                i2 = i2 + 1i64;
             }
             b2 = b2 + 1i64;
         }
@@ -970,7 +927,7 @@ func:compute_fn_live_regs = List<string>(LlFn:f, List<string>:trap_bbs) never fa
     pass live_regs;
 };
 
-func:collect_fn_bound_regs = List<string>(LlFn:f, List<string>:trap_bbs) never fails {
+func:collect_fn_bound_regs = List<string>(LlFn:f) never fails {
     List<string>:bound = raw list_init::<string>(32i64);
     int64:pi = 0i64;
     while (pi < f.params.count) decreases (f.params.count - pi) {
@@ -981,21 +938,19 @@ func:collect_fn_bound_regs = List<string>(LlFn:f, List<string>:trap_bbs) never f
     }
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                if (f.blocks[bi].instrs[ii].dst.len > 0i64) {
-                    discard(raw push_unique_str(@bound, f.blocks[bi].instrs[ii].dst));
-                }
-                ii = ii + 1i64;
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            if (f.blocks[bi].instrs[ii].dst.len > 0i64) {
+                discard(raw push_unique_str(@bound, f.blocks[bi].instrs[ii].dst));
             }
+            ii = ii + 1i64;
         }
         bi = bi + 1i64;
     }
     pass bound;
 };
 
-func:find_unbound_reg_in_instr = string(LlInstr:ins, List<string>:trap_bbs, List<string>:bound_regs) never fails {
+func:find_unbound_reg_in_instr = string(LlInstr:ins, List<string>:bound_regs) never fails {
     if ((ins.a.kind == OpKind.Reg) && (!(raw list_contains_str(bound_regs, ins.a.sym)))) {
         pass string_concat(ins.a.sym, "");
     }
@@ -1014,10 +969,8 @@ func:find_unbound_reg_in_instr = string(LlInstr:ins, List<string>:trap_bbs, List
     }
     int64:pi = 0i64;
     while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-        if (!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) {
-            if ((ins.phi_in[pi].val.kind == OpKind.Reg) && (!(raw list_contains_str(bound_regs, ins.phi_in[pi].val.sym)))) {
-                pass string_concat(ins.phi_in[pi].val.sym, "");
-            }
+        if ((ins.phi_in[pi].val.kind == OpKind.Reg) && (!(raw list_contains_str(bound_regs, ins.phi_in[pi].val.sym)))) {
+            pass string_concat(ins.phi_in[pi].val.sym, "");
         }
         pi = pi + 1i64;
     }
@@ -1027,7 +980,6 @@ func:find_unbound_reg_in_instr = string(LlInstr:ins, List<string>:trap_bbs, List
 func:compute_fn_reg_ranges_and_status = List<RegRangeEntry>(
     LlModule:m,
     LlFn:f,
-    List<string>:trap_bbs,
     FnRangeSummary->:own_sum,
     List<FnRangeSummary>->:all_sums,
     List<string>->:status_zero_out
@@ -1050,22 +1002,20 @@ func:compute_fn_reg_ranges_and_status = List<RegRangeEntry>(
         changed = false;
         int64:bi = 0i64;
         while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-            if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-                int64:ii = 0i64;
-                while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                    if (f.blocks[bi].instrs[ii].dst.len > 0i64) {
-                        ValRange:nr = raw eval_instr_range(m, f, f.blocks[bi], f.blocks[bi].instrs[ii], trap_bbs, @env, sz_regs, all_sums);
-                        if (raw set_reg_range(@env, f.blocks[bi].instrs[ii].dst, nr)) {
+            int64:ii = 0i64;
+            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+                if (f.blocks[bi].instrs[ii].dst.len > 0i64) {
+                    ValRange:nr = raw eval_instr_range(m, f, f.blocks[bi], f.blocks[bi].instrs[ii], @env, sz_regs, all_sums);
+                    if (raw set_reg_range(@env, f.blocks[bi].instrs[ii].dst, nr)) {
+                        changed = true;
+                    }
+                    if (raw eval_instr_status_zero(m, f.blocks[bi].instrs[ii], @env, sz_regs, all_sums)) {
+                        if (raw push_unique_str(@sz_regs, f.blocks[bi].instrs[ii].dst)) {
                             changed = true;
                         }
-                        if (raw eval_instr_status_zero(m, f.blocks[bi].instrs[ii], trap_bbs, @env, sz_regs, all_sums)) {
-                            if (raw push_unique_str(@sz_regs, f.blocks[bi].instrs[ii].dst)) {
-                                changed = true;
-                            }
-                        }
                     }
-                    ii = ii + 1i64;
                 }
+                ii = ii + 1i64;
             }
             bi = bi + 1i64;
         }
@@ -1077,14 +1027,10 @@ func:compute_fn_reg_ranges_and_status = List<RegRangeEntry>(
 // Returns `-1` on invalid non-trunc use, `1` on valid `Trunc <= 16` use, `0` on no use in `u`.
 func:check_wide_load_use_instr = int32(
     LlInstr:u,
-    List<string>:trap_bbs,
     List<string>:live_regs,
     string:ld_dst
 ) never fails {
     bool:u_live = (u.dst.len == 0i64) || (raw list_contains_str(live_regs, u.dst));
-    if ((u.op == LlOp.CondBr) && ((raw list_contains_str(trap_bbs, u.callee)) != (raw list_contains_str(trap_bbs, u.false_bb)))) {
-        u_live = false;
-    }
     if (!u_live) { pass 0i32; }
     bool:reads_a = (u.a.kind == OpKind.Reg) && string_equals(u.a.sym, ld_dst);
     bool:reads_b = (u.b.kind == OpKind.Reg) && string_equals(u.b.sym, ld_dst);
@@ -1099,8 +1045,7 @@ func:check_wide_load_use_instr = int32(
     }
     int64:pi = 0i64;
     while (pi < u.phi_in.count) decreases (u.phi_in.count - pi) {
-        if ((!(raw list_contains_str(trap_bbs, u.phi_in[pi].pred_bb))) &&
-            (u.phi_in[pi].val.kind == OpKind.Reg) && string_equals(u.phi_in[pi].val.sym, ld_dst)) {
+        if ((u.phi_in[pi].val.kind == OpKind.Reg) && string_equals(u.phi_in[pi].val.sym, ld_dst)) {
             reads_other = true;
         }
         pi = pi + 1i64;
@@ -1115,25 +1060,23 @@ func:check_wide_load_use_instr = int32(
     pass 0i32;
 };
 
-func:wide_load_only_narrow_truncated = bool(LlFn:f, List<string>:trap_bbs, List<string>:live_regs, string:ld_dst) never fails {
+func:wide_load_only_narrow_truncated = bool(LlFn:f, List<string>:live_regs, string:ld_dst) never fails {
     int32:trunc_uses = 0i32;
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_contains_str(trap_bbs, f.blocks[bi].label))) {
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                int32:ck = raw check_wide_load_use_instr(f.blocks[bi].instrs[ii], trap_bbs, live_regs, ld_dst);
-                if (ck < 0i32) { pass false; }
-                if (ck > 0i32) { trunc_uses = trunc_uses + 1i32; }
-                ii = ii + 1i64;
-            }
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            int32:ck = raw check_wide_load_use_instr(f.blocks[bi].instrs[ii], live_regs, ld_dst);
+            if (ck < 0i32) { pass false; }
+            if (ck > 0i32) { trunc_uses = trunc_uses + 1i32; }
+            ii = ii + 1i64;
         }
         bi = bi + 1i64;
     }
     pass (trunc_uses > 0i32);
 };
 
-func:instr_has_invalid_or_oor_imm = bool(LlInstr:ins, List<string>:trap_bbs) never fails {
+func:instr_has_invalid_or_oor_imm = bool(LlInstr:ins) never fails {
     if (ins.op == LlOp.Alloca) { pass false; }
     if (ins.a.out_of_i16_range || ins.b.out_of_i16_range || ins.c.out_of_i16_range) {
         pass true;
@@ -1145,9 +1088,7 @@ func:instr_has_invalid_or_oor_imm = bool(LlInstr:ins, List<string>:trap_bbs) nev
     }
     int64:pi = 0i64;
     while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-        if (!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) {
-            if (ins.phi_in[pi].val.out_of_i16_range) { pass true; }
-        }
+        if (ins.phi_in[pi].val.out_of_i16_range) { pass true; }
         pi = pi + 1i64;
     }
     int64:si = 0i64;
@@ -1159,7 +1100,7 @@ func:instr_has_invalid_or_oor_imm = bool(LlInstr:ins, List<string>:trap_bbs) nev
 };
 
 // Returns `1` on bad type/ptr/constant global, `2` on non-zero mutable global (`A5`), `0` when clean.
-func:instr_bad_global_kind = int32(LlModule:m, LlInstr:ins, List<string>:trap_bbs) never fails {
+func:instr_bad_global_kind = int32(LlModule:m, LlInstr:ins) never fails {
     List<string>:gs = raw list_init::<string>(4i64);
     if (ins.a.kind == OpKind.Global) { drop list_push(@gs, string_concat(ins.a.sym, "")); }
     if (ins.b.kind == OpKind.Global) { drop list_push(@gs, string_concat(ins.b.sym, "")); }
@@ -1173,7 +1114,7 @@ func:instr_bad_global_kind = int32(LlModule:m, LlInstr:ins, List<string>:trap_bb
     }
     int64:pi = 0i64;
     while (pi < ins.phi_in.count) decreases (ins.phi_in.count - pi) {
-        if ((!(raw list_contains_str(trap_bbs, ins.phi_in[pi].pred_bb))) && (ins.phi_in[pi].val.kind == OpKind.Global)) {
+        if (ins.phi_in[pi].val.kind == OpKind.Global) {
             drop list_push(@gs, string_concat(ins.phi_in[pi].val.sym, ""));
         }
         pi = pi + 1i64;
@@ -1340,7 +1281,6 @@ func:validate_one_instr = NIL(
     LlModule:m,
     LlFn:fn_cur,
     LlInstr:ins,
-    List<string>:trap_bbs,
     List<string>:live_regs,
     List<string>:bound_regs,
     List<string>:status_zero_regs,
@@ -1380,7 +1320,7 @@ func:validate_one_instr = NIL(
     }
 
     // `C2`: Refuse any reference to an unbound / undeclared SSA register (no silent `v_scratch_fallback` sharing!)
-    string:unbound_reg = raw find_unbound_reg_in_instr(ins, trap_bbs, bound_regs);
+    string:unbound_reg = raw find_unbound_reg_in_instr(ins, bound_regs);
     if (unbound_reg.len > 0i64) {
         drop push_2002(diags, m.source_file, dln, dcl,
             string_concat("NITGB-LOWER-002: Reference to unbound or undeclared SSA register ",
@@ -1394,7 +1334,7 @@ func:validate_one_instr = NIL(
         pass NIL;
     }
 
-    int32:bad_glob = raw instr_bad_global_kind(m, ins, trap_bbs);
+    int32:bad_glob = raw instr_bad_global_kind(m, ins);
     if (dst_live && (bad_glob > 0i32)) {
         if (bad_glob == 2i32) {
             drop push_2002(diags, m.source_file, dln, dcl,
@@ -1406,7 +1346,7 @@ func:validate_one_instr = NIL(
         pass NIL;
     }
 
-    if (dst_live && (raw instr_has_invalid_or_oor_imm(ins, trap_bbs))) {
+    if (dst_live && (raw instr_has_invalid_or_oor_imm(ins))) {
         drop push_2002(diags, m.source_file, dln, dcl,
             string_concat("NITGB-LOWER-002: Constant fails parsing, carries non-zero error status, or exceeds 16-bit SM83 range: ", raw_ln));
         pass NIL;
@@ -1422,8 +1362,11 @@ func:validate_one_instr = NIL(
     }
     if (dst_live && (op == LlOp.ExtractValue) && (ins.gep_const_off != 0i32)) {
         if (ins.alloca_bytes == 2i32) {
-            drop push_2002(diags, m.source_file, dln, dcl,
-                string_concat("NITGB-LOWER-002: Live extraction of with.overflow carry bit outside elided @npk_trap guard is unsupported: ", raw_ln));
+            // `ll_narrow` computes the bit from the intrinsic's own operands, so it must be able to see the intrinsic.
+            if ((raw overflow_bit_callee(fn_cur, ins)).len == 0i64) {
+                drop push_2002(diags, m.source_file, dln, dcl,
+                    string_concat("NITGB-LOWER-002: Overflow bit is not read directly from a with.overflow intrinsic and cannot be lowered on SM83: ", raw_ln));
+            }
         } else {
             if (!(raw operand_is_status_zero(ins.a, status_zero_regs))) {
                 drop push_2002(diags, m.source_file, dln, dcl,
@@ -1443,6 +1386,13 @@ func:validate_one_instr = NIL(
         if (raw is_forbidden_heap_callee(cal)) {
             drop push_2002(diags, m.source_file, dln, dcl,
                 string_concat("NITGB-LOWER-002: Dynamic heap allocation is forbidden in DMG ROM code: ", cal));
+            pass NIL;
+        }
+        if (string_equals(cal, "@npk_trap")) {
+            if ((ins.call_args.count != 1i64) || (ins.call_args[0i64].kind != OpKind.Imm)) {
+                drop push_2002(diags, m.source_file, dln, dcl,
+                    string_concat("NITGB-LOWER-002: @npk_trap needs one constant error code to load for the trap routine on SM83: ", raw_ln));
+            }
             pass NIL;
         }
         if (dst_live && (raw is_wide_mul_intrinsic(cal))) {
@@ -1520,7 +1470,7 @@ func:validate_one_instr = NIL(
             string_concat("NITGB-LOWER-002: >16-bit memory store cannot be narrowed to 2-byte SM83 store: ", raw_ln));
     }
     if (dst_live && (op == LlOp.Load) && (ins.dst_bits > 16i32)) {
-        if (!(raw wide_load_only_narrow_truncated(fn_cur, trap_bbs, live_regs, dst))) {
+        if (!(raw wide_load_only_narrow_truncated(fn_cur, live_regs, dst))) {
             drop push_2002(diags, m.source_file, dln, dcl,
                 string_concat("NITGB-LOWER-002: >16-bit memory load is only valid when immediately truncated to i8/i16: ", raw_ln));
         }
@@ -1687,17 +1637,9 @@ pub func:ll_validate_freestanding = List<CompilerDiag>(LlModule:m, CallGraph:cg)
                 reach1 = (cg.nodes[f1].root_mask != 0i32) && (!(raw is_hw_or_llvm_intrinsic(m.fns[f1].llvm_name)));
             }
             if (reach1) {
-                List<string>:tb1 = raw list_init::<string>(8i64);
-                int64:t1 = 0i64;
-                while (t1 < m.fns[f1].blocks.count) decreases (m.fns[f1].blocks.count - t1) {
-                    if (raw block_is_trap_only(m.fns[f1].blocks[t1])) {
-                        drop list_push(@tb1, string_concat(m.fns[f1].blocks[t1].label, ""));
-                    }
-                    t1 = t1 + 1i64;
-                }
-                List<string>:lv1 = raw compute_fn_live_regs(m.fns[f1], tb1);
+                List<string>:lv1 = raw compute_fn_live_regs(m.fns[f1]);
                 List<string>:sz_regs1 = raw list_init::<string>(8i64);
-                List<RegRangeEntry>:env1 = raw compute_fn_reg_ranges_and_status(m, m.fns[f1], tb1, @(sums[f1]), @sums, @sz_regs1);
+                List<RegRangeEntry>:env1 = raw compute_fn_reg_ranges_and_status(m, m.fns[f1], @(sums[f1]), @sums, @sz_regs1);
 
                 bool:saw_ret = false;
                 ValRange:ret_acc = raw rng_unknown();
@@ -1705,15 +1647,13 @@ pub func:ll_validate_freestanding = List<CompilerDiag>(LlModule:m, CallGraph:cg)
                 bool:all_rets_status_zero = true;
                 int64:b1 = 0i64;
                 while (b1 < m.fns[f1].blocks.count) decreases (m.fns[f1].blocks.count - b1) {
-                    if (!(raw list_contains_str(tb1, m.fns[f1].blocks[b1].label))) {
-                        int64:i1 = 0i64;
-                        while (i1 < m.fns[f1].blocks[b1].instrs.count) decreases (m.fns[f1].blocks[b1].instrs.count - i1) {
-                            drop propagate_dag_instr(
-                                m, m.fns[f1], m.fns[f1].blocks[b1].instrs[i1], lv1, @env1, sz_regs1,
-                                @saw_ret, @ret_acc, @saw_any_ret_term, @all_rets_status_zero, @next_sums
-                            );
-                            i1 = i1 + 1i64;
-                        }
+                    int64:i1 = 0i64;
+                    while (i1 < m.fns[f1].blocks[b1].instrs.count) decreases (m.fns[f1].blocks[b1].instrs.count - i1) {
+                        drop propagate_dag_instr(
+                            m, m.fns[f1], m.fns[f1].blocks[b1].instrs[i1], lv1, @env1, sz_regs1,
+                            @saw_ret, @ret_acc, @saw_any_ret_term, @all_rets_status_zero, @next_sums
+                        );
+                        i1 = i1 + 1i64;
                     }
                     b1 = b1 + 1i64;
                 }
@@ -1756,35 +1696,25 @@ pub func:ll_validate_freestanding = List<CompilerDiag>(LlModule:m, CallGraph:cg)
                 pmi = pmi + 1i64;
             }
 
-            List<string>:trap_bbs = raw list_init::<string>(8i64);
-            int64:tbi = 0i64;
-            while (tbi < m.fns[fi].blocks.count) decreases (m.fns[fi].blocks.count - tbi) {
-                if (raw block_is_trap_only(m.fns[fi].blocks[tbi])) {
-                    drop list_push(@trap_bbs, string_concat(m.fns[fi].blocks[tbi].label, ""));
-                }
-                tbi = tbi + 1i64;
-            }
             if ((m.fns[fi].blocks.count > 0i64) && (raw block_is_trap_only(m.fns[fi].blocks[0i64]))) {
                 drop push_2002(@diags, m.source_file, 1i32, 1i32,
                     string_concat("NITGB-LOWER-002: Function entry block unconditionally calls @npk_trap and cannot be lowered on SM83: ", m.fns[fi].llvm_name));
             }
 
-            List<string>:live_regs = raw compute_fn_live_regs(m.fns[fi], trap_bbs);
-            List<string>:bound_regs = raw collect_fn_bound_regs(m.fns[fi], trap_bbs);
+            List<string>:live_regs = raw compute_fn_live_regs(m.fns[fi]);
+            List<string>:bound_regs = raw collect_fn_bound_regs(m.fns[fi]);
             List<string>:status_zero_regs = raw list_init::<string>(8i64);
-            List<RegRangeEntry>:env = raw compute_fn_reg_ranges_and_status(m, m.fns[fi], trap_bbs, @(sums[fi]), @sums, @status_zero_regs);
+            List<RegRangeEntry>:env = raw compute_fn_reg_ranges_and_status(m, m.fns[fi], @(sums[fi]), @sums, @status_zero_regs);
 
             int64:bi = 0i64;
             while (bi < m.fns[fi].blocks.count) decreases (m.fns[fi].blocks.count - bi) {
-                if (!(raw list_contains_str(trap_bbs, m.fns[fi].blocks[bi].label))) {
-                    int64:ii = 0i64;
-                    while (ii < m.fns[fi].blocks[bi].instrs.count) decreases (m.fns[fi].blocks[bi].instrs.count - ii) {
-                        drop validate_one_instr(
-                            m, m.fns[fi], m.fns[fi].blocks[bi].instrs[ii], trap_bbs,
-                            live_regs, bound_regs, status_zero_regs, @env, @diags
-                        );
-                        ii = ii + 1i64;
-                    }
+                int64:ii = 0i64;
+                while (ii < m.fns[fi].blocks[bi].instrs.count) decreases (m.fns[fi].blocks[bi].instrs.count - ii) {
+                    drop validate_one_instr(
+                        m, m.fns[fi], m.fns[fi].blocks[bi].instrs[ii],
+                        live_regs, bound_regs, status_zero_regs, @env, @diags
+                    );
+                    ii = ii + 1i64;
                 }
                 bi = bi + 1i64;
             }

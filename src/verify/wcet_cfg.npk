@@ -46,6 +46,16 @@ func:known_microloop_trips = int32(string:lbl) never fails {
     pass -1i32;
 };
 
+// True for both instructions of a failed check (`ld a, <code>` + `jp f_nitgb_trap`). The trap routine never returns, so a
+// path through them leaves the handler for good and is no part of what it costs to finish one.
+func:is_trap_exit_item = bool(List<Sm83Item>:items, int64:i) never fails {
+    if (items[i].is_branch && string_equals(items[i].target_label, raw trap_routine_sym())) { pass true; }
+    if (((i + 1i64) < items.count) && items[i + 1i64].is_branch && (raw str_starts(items[i].text, "ld a, $"))) {
+        pass string_equals(items[i + 1i64].target_label, raw trap_routine_sym());
+    }
+    pass false;
+};
+
 // Computes conservative worst-case T-cycles of a single `Sm83Fn` body:
 //   - For `StatRoot`, each pre-Mode-0 wait loop (`.l_whb_*`) synchronizes with HBlank entry;
 //     the critical `80` T-cycle Mode-0 window checks every wait-to-wait span (from each wait
@@ -155,7 +165,7 @@ func:compute_fn_self_cost = FnCostMemo(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnC
         int64:sp_end = span_ends[sp_i];
         i = span_starts[sp_i];
         while (i < sp_end) decreases (sp_end - i) {
-            if (sf.items[i].kind == Sm83ItemKind.Insn) {
+            if ((sf.items[i].kind == Sm83ItemKind.Insn) && (!(raw is_trap_exit_item(sf.items, i)))) {
                 int64:w = mult[i] => int64;
                 sp_cur = sp_cur + ((sf.items[i].tcycles => int64) * w);
                 if (sf.items[i].triggers_oam_dma) {

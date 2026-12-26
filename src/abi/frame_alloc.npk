@@ -491,6 +491,7 @@ pub func:allocate_static_frames_with_state = FramePlan(
     drop strbuf_line(@hsb, "h_cur_rom_bank::");
     drop strbuf_line(@hsb, "    ds 1");
     drop strbuf_line(@hsb, "h_bcall_arg_a::");
+    drop strbuf_line(@hsb, "h_trap_code::"); // Same byte: `f_nitgb_trap` never returns, so no bank call can need it again
     drop strbuf_line(@hsb, "    ds 1");
     drop strbuf_line(@hsb, "h_bcall_ret_a::");
     drop strbuf_line(@hsb, "    ds 1");

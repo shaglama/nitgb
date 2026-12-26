@@ -1,4 +1,4 @@
-// ll_narrow.npk — Status-Zero Tuple Stripper, Trap-Guard Elider & `i64->i16` Address Narrower (Track C, WP-15)
+// ll_narrow.npk — Status-Zero Tuple Stripper, Overflow-Guard Lowering & `i64->i16` Address Narrower (Track C, WP-15)
 // Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
 
 mod:ll_narrow;
@@ -8,6 +8,11 @@ use "./ll_lexer.npk".*;
 use "./ll_globals.npk".*;
 use "./ll_reader.npk".*;
 
+// Blocks that end in `@npk_trap` are ordinary blocks here: `isel_intrinsic_rt.npk` lowers the call to a jump to the
+// shared routine `f_nitgb_trap`. A guard is dropped only where `ll_validate` has proven that it can't fail (see
+// `narrow_fn`), and a block only once nothing branches to it any more.
+//
+// True iff `bb` calls `@npk_trap`. The validator uses it only to refuse a function whose entry block always traps.
 pub func:block_is_trap_only = bool(LlBlock:bb) never fails {
     int64:i = 0i64;
     while (i < bb.instrs.count) decreases (bb.instrs.count - i) {
@@ -45,7 +50,7 @@ func:copy_narrow_op = LlOperand(LlOperand:src) never fails {
     };
 };
 
-func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
+func:narrow_instr = LlInstr(LlInstr:src) never fails {
     LlOp:op = src.op;
     LlOperand:na = raw copy_narrow_op(src.a);
     LlOperand:nb = raw copy_narrow_op(src.b);
@@ -108,27 +113,6 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
                     op = LlOp.RetVoid;
                     na = raw op_none();
                     nbits = 0i32;
-                } else {
-                    if (op == LlOp.CondBr) {
-                        bool:t_trap = raw list_has_str(trap_bbs, ncal);
-                        bool:f_trap = raw list_has_str(trap_bbs, nfbb);
-                        if (t_trap && (!f_trap)) {
-                            op = LlOp.Br;
-                            ncal = string_concat(nfbb, "");
-                            nfbb = "";
-                        } else {
-                            if (f_trap && (!t_trap)) {
-                                op = LlOp.Br;
-                                nfbb = "";
-                            }
-                        }
-                    } else {
-                        if (op == LlOp.Switch) {
-                            if ((raw list_has_str(trap_bbs, nfbb)) && (src.sw_arms.count > 0i64)) {
-                                nfbb = string_concat(src.sw_arms[0i64].target_bb, "");
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -150,12 +134,10 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
     List<PhiIncoming>:nphi = raw list_init::<PhiIncoming>(src.phi_in.count + 1i64);
     int64:pi = 0i64;
     while (pi < src.phi_in.count) decreases (src.phi_in.count - pi) {
-        if (!(raw list_has_str(trap_bbs, src.phi_in[pi].pred_bb))) {
-            drop list_push(@nphi, PhiIncoming{
-                val: raw copy_narrow_op(src.phi_in[pi].val),
-                pred_bb: string_concat(src.phi_in[pi].pred_bb, "")
-            });
-        }
+        drop list_push(@nphi, PhiIncoming{
+            val: raw copy_narrow_op(src.phi_in[pi].val),
+            pred_bb: string_concat(src.phi_in[pi].pred_bb, "")
+        });
         pi = pi + 1i64;
     }
 
@@ -192,12 +174,206 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
     };
 };
 
-func:narrow_fn = LlFn(LlFn:f) never fails {
-    List<string>:trap_bbs = raw list_init::<string>(8i64);
+// The `with.overflow` intrinsic that `ev` (`extractvalue { iN, i1 } %t, 1`) reads its bit from, or "" when `%t` is
+// anything else (a phi, a select, an insertvalue).
+pub func:overflow_bit_callee = string(LlFn:f, LlInstr:ev) never fails {
+    if ((ev.op != LlOp.ExtractValue) || (ev.gep_const_off == 0i32) || (ev.alloca_bytes != 2i32) || (ev.a.kind != OpKind.Reg)) {
+        pass "";
+    }
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (raw block_is_trap_only(f.blocks[bi])) {
-            drop list_push(@trap_bbs, string_concat(f.blocks[bi].label, ""));
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            if ((f.blocks[bi].instrs[ii].op == LlOp.Call) && string_equals(f.blocks[bi].instrs[ii].dst, ev.a.sym)) {
+                if (((raw find_sub_from(f.blocks[bi].instrs[ii].callee, ".with.overflow.i", 0i64)) > 0i64) &&
+                    (f.blocks[bi].instrs[ii].call_args.count == 2i64)) {
+                    pass string_concat(f.blocks[bi].instrs[ii].callee, "");
+                }
+                pass "";
+            }
+            ii = ii + 1i64;
+        }
+        bi = bi + 1i64;
+    }
+    pass "";
+};
+
+// Width of an 8- or 16-bit `with.overflow` intrinsic, 0 for a wider one.
+func:overflow_op_bits = int32(string:cal) never fails {
+    if (raw str_ends(cal, ".i8")) { pass 8i32; }
+    if (raw str_ends(cal, ".i16")) { pass 16i32; }
+    pass 0i32;
+};
+
+func:op_ssa = LlOperand(string:sym, int32:bits) never fails {
+    pass LlOperand{
+        kind: OpKind.Reg,
+        imm: 0i32,
+        sym: string_concat(sym, ""),
+        bit_width: bits,
+        out_of_i16_range: false
+    };
+};
+
+// Appends `dst = op a, b` (or `icmp pred a, b`), taking the source line from `at`. `dst_sfx` names a new SSA value.
+func:push_bin = LlOperand(
+    List<LlInstr>->:out,
+    LlInstr:at,
+    string:dst_sfx,
+    LlOp:op,
+    CmpPred:pred,
+    int32:bits,
+    LlOperand:a,
+    LlOperand:b
+) never fails {
+    string:nm = string_concat(at.dst, dst_sfx);
+    drop list_push(out, LlInstr{
+        op: op,
+        dst: string_concat(nm, ""),
+        dst_bits: bits,
+        pred: pred,
+        a: raw copy_operand(a),
+        b: raw copy_operand(b),
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: string_concat(at.raw_line, ""),
+        dbg_line: at.dbg_line,
+        dbg_col: at.dbg_col
+    });
+    pass (raw op_ssa(nm, bits));
+};
+
+// Lowers `ev` = `extractvalue { iN, i1 } (@llvm.<op>.with.overflow.iN(a, b)), 1` to ordinary 8/16-bit instructions over
+// `a`, `b` and the wrapped result `r` (after narrowing, `%t` itself holds `r`):
+//   uadd  r <u a                       usub  a <u b
+//   sadd  ((r ^ a) & (r ^ b)) <s 0     ssub  ((a ^ b) & (a ^ r)) <s 0
+//   i8 mul   the 16-bit product differs from the zero- or sign-extended `r`
+//   i16 mul  a != 0 and r / a != b, or (signed only) a == -1 and b == -32768, where `r / a` itself wraps back to `b`
+// For i32/i64 the bit is 0: `ll_validate` has refused every live operation that it can't prove to stay within 16 bits.
+func:push_overflow_bit = NIL(List<LlInstr>->:out, LlFn:f, LlInstr:ev, string:cal) never fails {
+    int32:w = raw overflow_op_bits(cal);
+
+    LlOperand:a = raw op_none();
+    LlOperand:b = raw op_none();
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            if (string_equals(f.blocks[bi].instrs[ii].dst, ev.a.sym)) {
+                a = raw copy_narrow_op(f.blocks[bi].instrs[ii].call_args[0i64]);
+                b = raw copy_narrow_op(f.blocks[bi].instrs[ii].call_args[1i64]);
+            }
+            ii = ii + 1i64;
+        }
+        bi = bi + 1i64;
+    }
+    LlOperand:r = raw op_ssa(ev.a.sym, w);
+    LlOperand:zero = raw op_imm(0i32, w);
+    if (w == 0i32) {
+        discard(raw push_bin(out, ev, "", LlOp.Move, CmpPred.Eq, 1i32, raw op_imm(0i32, 1i32), raw op_none()));
+        pass NIL;
+    }
+
+    if (raw str_starts(cal, "@llvm.uadd.")) {
+        discard(raw push_bin(out, ev, "", LlOp.ICmp, CmpPred.Ult, 1i32, r, a));
+        pass NIL;
+    }
+    if (raw str_starts(cal, "@llvm.usub.")) {
+        discard(raw push_bin(out, ev, "", LlOp.ICmp, CmpPred.Ult, 1i32, a, b));
+        pass NIL;
+    }
+    if (raw str_starts(cal, "@llvm.sadd.")) {
+        LlOperand:p1 = raw push_bin(out, ev, ".nitgb.ra", LlOp.Xor, CmpPred.Eq, w, r, a);
+        LlOperand:p2 = raw push_bin(out, ev, ".nitgb.rb", LlOp.Xor, CmpPred.Eq, w, r, b);
+        LlOperand:p3 = raw push_bin(out, ev, ".nitgb.and", LlOp.And, CmpPred.Eq, w, p1, p2);
+        discard(raw push_bin(out, ev, "", LlOp.ICmp, CmpPred.Slt, 1i32, p3, zero));
+        pass NIL;
+    }
+    if (raw str_starts(cal, "@llvm.ssub.")) {
+        LlOperand:m1 = raw push_bin(out, ev, ".nitgb.ab", LlOp.Xor, CmpPred.Eq, w, a, b);
+        LlOperand:m2 = raw push_bin(out, ev, ".nitgb.ar", LlOp.Xor, CmpPred.Eq, w, a, r);
+        LlOperand:m3 = raw push_bin(out, ev, ".nitgb.and", LlOp.And, CmpPred.Eq, w, m1, m2);
+        discard(raw push_bin(out, ev, "", LlOp.ICmp, CmpPred.Slt, 1i32, m3, zero));
+        pass NIL;
+    }
+
+    bool:is_signed = raw str_starts(cal, "@llvm.smul.");
+    if (w == 8i32) {
+        LlOp:ext = LlOp.ZExt;
+        if (is_signed) { ext = LlOp.SExt; }
+        LlOperand:wa = raw push_bin(out, ev, ".nitgb.wa", ext, CmpPred.Eq, 16i32, a, raw op_none());
+        LlOperand:wb = raw push_bin(out, ev, ".nitgb.wb", ext, CmpPred.Eq, 16i32, b, raw op_none());
+        LlOperand:wr = raw push_bin(out, ev, ".nitgb.wr", ext, CmpPred.Eq, 16i32, r, raw op_none());
+        LlOperand:wp = raw push_bin(out, ev, ".nitgb.wp", LlOp.Mul, CmpPred.Eq, 16i32, wa, wb);
+        discard(raw push_bin(out, ev, "", LlOp.ICmp, CmpPred.Ne, 1i32, wp, wr));
+        pass NIL;
+    }
+    LlOp:dv = LlOp.UDiv;
+    if (is_signed) { dv = LlOp.SDiv; }
+    LlOperand:q  = raw push_bin(out, ev, ".nitgb.q", dv, CmpPred.Eq, 16i32, r, a);
+    LlOperand:c1 = raw push_bin(out, ev, ".nitgb.qb", LlOp.ICmp, CmpPred.Ne, 1i32, q, b);
+    LlOperand:c2 = raw push_bin(out, ev, ".nitgb.nz", LlOp.ICmp, CmpPred.Ne, 1i32, a, zero);
+    if (!is_signed) {
+        discard(raw push_bin(out, ev, "", LlOp.And, CmpPred.Eq, 1i32, c1, c2));
+        pass NIL;
+    }
+    LlOperand:c3 = raw push_bin(out, ev, ".nitgb.qz", LlOp.And, CmpPred.Eq, 1i32, c1, c2);
+    LlOperand:c4 = raw push_bin(out, ev, ".nitgb.m1", LlOp.ICmp, CmpPred.Eq, 1i32, a, raw op_imm(-1i32, 16i32));
+    LlOperand:c5 = raw push_bin(out, ev, ".nitgb.mn", LlOp.ICmp, CmpPred.Eq, 1i32, b, raw op_imm(-32768i32, 16i32));
+    LlOperand:c6 = raw push_bin(out, ev, ".nitgb.mm", LlOp.And, CmpPred.Eq, 1i32, c4, c5);
+    discard(raw push_bin(out, ev, "", LlOp.Or, CmpPred.Eq, 1i32, c3, c6));
+    pass NIL;
+};
+
+// True iff `t` is a `CondBr` on an overflow bit that `ll_validate` has proven to be 0, so only its false side can be taken.
+func:is_proven_guard = bool(LlInstr:t, List<string>:proven_zero) never fails {
+    pass ((t.op == LlOp.CondBr) && (t.a.kind == OpKind.Reg) && (raw list_has_str(proven_zero, t.a.sym)));
+};
+
+// True iff a branch or switch of `f`, other than the failing side of a proven guard, goes to `lbl`.
+func:block_is_branched_to = bool(LlFn:f, List<string>:proven_zero, string:lbl) never fails {
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        if (f.blocks[bi].instrs.count > 0i64) {
+            int64:ti = f.blocks[bi].instrs.count - 1i64;
+            LlOp:op = f.blocks[bi].instrs[ti].op;
+            if ((op == LlOp.Br) || (op == LlOp.CondBr)) {
+                if (string_equals(f.blocks[bi].instrs[ti].callee, lbl) &&
+                    (!(raw is_proven_guard(f.blocks[bi].instrs[ti], proven_zero)))) { pass true; }
+            }
+            if ((op == LlOp.CondBr) || (op == LlOp.Switch)) {
+                if (string_equals(f.blocks[bi].instrs[ti].false_bb, lbl)) { pass true; }
+            }
+            int64:si = 0i64;
+            while (si < f.blocks[bi].instrs[ti].sw_arms.count) decreases (f.blocks[bi].instrs[ti].sw_arms.count - si) {
+                if (string_equals(f.blocks[bi].instrs[ti].sw_arms[si].target_bb, lbl)) { pass true; }
+                si = si + 1i64;
+            }
+        }
+        bi = bi + 1i64;
+    }
+    pass false;
+};
+
+func:narrow_fn = LlFn(LlFn:f) never fails {
+    // Overflow bits of i32/i64 operations. `ll_validate` has proven that every live one stays within 16 bits: always 0
+    List<string>:proven_zero = raw list_init::<string>(4i64);
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        int64:pz = 0i64;
+        while (pz < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - pz) {
+            string:pc = raw overflow_bit_callee(f, f.blocks[bi].instrs[pz]);
+            if ((pc.len > 0i64) && ((raw overflow_op_bits(pc)) == 0i32)) {
+                drop list_push(@proven_zero, string_concat(f.blocks[bi].instrs[pz].dst, ""));
+            }
+            pz = pz + 1i64;
         }
         bi = bi + 1i64;
     }
@@ -205,11 +381,26 @@ func:narrow_fn = LlFn(LlFn:f) never fails {
     List<LlBlock>:nbbs = raw list_init::<LlBlock>(f.blocks.count + 1i64);
     bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_has_str(trap_bbs, f.blocks[bi].label))) {
+        // Leave out a trap block that only proven guards branch to
+        bool:is_used = (bi == 0i64) || (!(raw block_is_trap_only(f.blocks[bi]))) ||
+                       (raw block_is_branched_to(f, proven_zero, f.blocks[bi].label));
+        if (is_used) {
             List<LlInstr>:nins = raw list_init::<LlInstr>(f.blocks[bi].instrs.count + 1i64);
             int64:ii = 0i64;
             while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                drop list_push(@nins, raw narrow_instr(f.blocks[bi].instrs[ii], trap_bbs));
+                string:ov_cal = raw overflow_bit_callee(f, f.blocks[bi].instrs[ii]);
+                if (ov_cal.len > 0i64) {
+                    drop push_overflow_bit(@nins, f, f.blocks[bi].instrs[ii], ov_cal);
+                } else {
+                    LlInstr:ni = raw narrow_instr(f.blocks[bi].instrs[ii]);
+                    if (raw is_proven_guard(f.blocks[bi].instrs[ii], proven_zero)) {
+                        ni.op = LlOp.Br;
+                        ni.callee = string_concat(ni.false_bb, "");
+                        ni.false_bb = "";
+                        ni.a = raw op_none();
+                    }
+                    drop list_push(@nins, move(ni));
+                }
                 ii = ii + 1i64;
             }
             drop list_push(@nbbs, LlBlock{

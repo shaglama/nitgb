@@ -16,6 +16,133 @@ use "../../src/abi/abi_lower.npk".*;
 use "../../src/abi/bank_plan.npk".*;
 use "../../src/compile_api.npk".*;
 
+func:as_signed = int64(int64:v, int32:bits) never fails {
+    if ((bits == 8i32) && (v >= 128i64)) { pass (v - 256i64); }
+    if ((bits == 16i32) && (v >= 32768i64)) { pass (v - 65536i64); }
+    pass v;
+};
+
+func:wrap_bits = int64(int64:v, int32:bits) never fails {
+    if (bits == 1i32) { pass (v & 1i64); }
+    if (bits == 8i32) { pass (v & 255i64); }
+    pass (v & 65535i64);
+};
+
+func:operand_value = int64(LlOperand:o, List<string>:names, List<int64>:vals) never fails {
+    if (o.kind == OpKind.Imm) { pass (raw wrap_bits(o.imm => int64, o.bit_width)); }
+    int64:i = 0i64;
+    while (i < names.count) decreases (names.count - i) {
+        if (string_equals(names[i], o.sym)) { pass (raw wrap_bits(vals[i], o.bit_width)); }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// Runs the one block of a narrowed function on `%a` and `%b` and returns the value of `want`. Knows only the operations
+// that `ll_narrow` lowers a `with.overflow` intrinsic to, and returns -1 on any other.
+func:run_narrowed = int64(LlFn:f, int64:a, int64:b, string:want) never fails {
+    List<string>:names = raw list_init::<string>(16i64);
+    List<int64>:vals = raw list_init::<int64>(16i64);
+    drop list_push(@names, "%a");
+    drop list_push(@vals, a);
+    drop list_push(@names, "%b");
+    drop list_push(@vals, b);
+    int64:i = 0i64;
+    while (i < f.blocks[0i64].instrs.count) decreases (f.blocks[0i64].instrs.count - i) {
+        LlOp:op = f.blocks[0i64].instrs[i].op;
+        if ((op != LlOp.RetVoid) && (op != LlOp.Ret)) {
+            int32:w = f.blocks[0i64].instrs[i].a.bit_width;
+            int64:x = raw operand_value(f.blocks[0i64].instrs[i].a, names, vals);
+            int64:y = raw operand_value(f.blocks[0i64].instrs[i].b, names, vals);
+            int64:sx = raw as_signed(x, w);
+            int64:sy = raw as_signed(y, w);
+            int64:v = -1i64;
+            if ((op == LlOp.Move) || (op == LlOp.ZExt)) { v = x; }
+            if (op == LlOp.SExt) { v = sx; }
+            if (op == LlOp.Add) { v = x + y; }
+            if (op == LlOp.Sub) { v = x - y; }
+            if (op == LlOp.Mul) { v = x * y; }
+            if (op == LlOp.And) { v = x & y; }
+            if (op == LlOp.Or)  { v = x | y; }
+            if (op == LlOp.Xor) { v = x ^ y; }
+            if (op == LlOp.UDiv) { v = 0i64; if (y != 0i64) { v = x / y; } }   // As `isel_div16_clean`: x / 0 is 0
+            if (op == LlOp.SDiv) { v = 0i64; if (sy != 0i64) { v = sx / sy; } }
+            if (op == LlOp.ICmp) {
+                bool:t = false;
+                pick (f.blocks[0i64].instrs[i].pred) {
+                    (CmpPred.Eq)  { t = (x == y); },
+                    (CmpPred.Ne)  { t = (x != y); },
+                    (CmpPred.Ult) { t = (x < y); },
+                    (CmpPred.Slt) { t = (sx < sy); },
+                    (*)           { pass -1i64; }
+                }
+                v = 0i64;
+                if (t) { v = 1i64; }
+            }
+            if ((op != LlOp.Move) && (op != LlOp.ZExt) && (op != LlOp.SExt) && (op != LlOp.Add) && (op != LlOp.Sub) &&
+                (op != LlOp.Mul) && (op != LlOp.And) && (op != LlOp.Or) && (op != LlOp.Xor) && (op != LlOp.UDiv) &&
+                (op != LlOp.SDiv) && (op != LlOp.ICmp)) { pass -1i64; }
+            drop list_push(@names, string_concat(f.blocks[0i64].instrs[i].dst, ""));
+            drop list_push(@vals, raw wrap_bits(v, f.blocks[0i64].instrs[i].dst_bits));
+        }
+        i = i + 1i64;
+    }
+    pass (raw operand_value(LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: string_concat(want, ""), bit_width: 16i32, out_of_i16_range: false }, names, vals));
+};
+
+fixed string[6]:K_OV_OPS = ["uadd", "usub", "umul", "sadd", "ssub", "smul"];
+fixed int64[24]:K_OV_EDGES = [
+    0i64, 1i64, 2i64, 3i64, 5i64, 15i64, 16i64, 17i64, 100i64, 127i64, 128i64, 129i64,
+    181i64, 182i64, 254i64, 255i64, 256i64, 257i64, 16384i64, 32767i64, 32768i64, 32769i64, 65534i64, 65535i64
+];
+
+// True iff the lowered result and overflow bit of `@llvm.<op>.with.overflow` are right for every pair of edge values.
+func:overflow_bit_is_right = bool(string:ov_op, int32:bits) never fails {
+    string:ty = "i8";
+    if (bits == 16i32) { ty = "i16"; }
+    string:tup = string_concat("{ ", string_concat(ty, ", i1 }"));
+    string:ir = string_concat("define { i32 } @npk.g.f(", string_concat(ty, string_concat(" %a, ", string_concat(ty, " %b) {\nentry:\n  %t = call "))));
+    ir = string_concat(ir, string_concat(tup, string_concat(" @llvm.", string_concat(ov_op, string_concat(".with.overflow.", ty)))));
+    ir = string_concat(ir, string_concat("(", string_concat(ty, string_concat(" %a, ", string_concat(ty, " %b)\n")))));
+    ir = string_concat(ir, string_concat("  %r = extractvalue ", string_concat(tup, " %t, 0\n")));
+    ir = string_concat(ir, string_concat("  %o = extractvalue ", string_concat(tup, " %t, 1\n  ret { i32 } zeroinitializer\n}\n")));
+    LlModule:nm = raw ll_narrow_module(raw ll_parse_module(ir, "neg.npk"));
+    if ((nm.fns.count != 1i64) || (nm.fns[0i64].blocks.count != 1i64)) { pass false; }
+
+    bool:is_s = raw str_starts(ov_op, "s");
+    int64:lo = 0i64;
+    int64:hi = 255i64;
+    if (bits == 16i32) { hi = 65535i64; }
+    if (is_s) {
+        lo = 0i64 - ((hi + 1i64) / 2i64);
+        hi = 0i64 - lo - 1i64;
+    }
+    int64:i = 0i64;
+    while (i < K_OV_EDGES.len) decreases (K_OV_EDGES.len - i) {
+        int64:j = 0i64;
+        while (j < K_OV_EDGES.len) decreases (K_OV_EDGES.len - j) {
+            int64:a = raw wrap_bits(K_OV_EDGES[i], bits);
+            int64:b = raw wrap_bits(K_OV_EDGES[j], bits);
+            int64:x = a;
+            int64:y = b;
+            if (is_s) {
+                x = raw as_signed(a, bits);
+                y = raw as_signed(b, bits);
+            }
+            int64:exact = x * y;
+            if (raw str_ends(ov_op, "add")) { exact = x + y; }
+            if (raw str_ends(ov_op, "sub")) { exact = x - y; }
+            int64:want_o = 0i64;
+            if ((exact < lo) || (exact > hi)) { want_o = 1i64; }
+            if ((raw run_narrowed(nm.fns[0i64], a, b, "%o")) != want_o) { pass false; }
+            if ((raw run_narrowed(nm.fns[0i64], a, b, "%r")) != (raw wrap_bits(exact, bits))) { pass false; }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
 func:has_diag_code = bool(CoreCompileOutput:res, int32:code) never fails {
     int64:i = 0i64;
     while (i < res.report.diags.count) decreases (res.report.diags.count - i) {
@@ -238,11 +365,25 @@ func:main = int32(cstring[]:_~argv) {
     string:r4_inv_loop = "%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  br label %hdr\nhdr:\n  %i = phi i32 [ 0, %entry ], [ %n, %latch ]\n  %done = icmp sge i32 %i, 16\n  br i1 %done, label %exit, label %body\nbody:\n  %t = trunc i32 %i to i8\n  store i8 %t, ptr %s\n  br label %latch\nlatch:\n  %n = add i32 %i, 1\n  br label %hdr\nexit:\n  ret { i32 } zeroinitializer\n}\n";
     if (!((raw compile_ll_to_sm83(r4_inv_loop, base_toml, "neg.npk", "neg.asm")).ok)) { exit 102i32; }
 
-    // R4-A2: Non-zero or unproven error-status write/return/extract & live `with.overflow` bit extract MUST fail `2002`!
+    // R4-A2: Non-zero or unproven error-status write/return/extract MUST fail `2002`, while a live `with.overflow` bit is lowered
     if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.err_fn() {\nentry:\n  %t = insertvalue { i8, i32 } zeroinitializer, i32 5, 1\n  ret { i8, i32 } %t\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.err_fn()\n  %e = extractvalue { i8, i32 } %c, 1\n  %b = trunc i32 %e to i8\n  store i8 %b, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 103i32; }
     if (!(raw check_2002("%GameState = type { i8 }\ndefine { i8, i32 } @npk.neg.lit_err() {\nentry:\n  ret { i8, i32 } { i8 1, i32 7 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i8, i32 } @npk.neg.lit_err()\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 104i32; }
     if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  ret { i32 } { i32 9 }\n}\n", base_toml))) { exit 105i32; }
-    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %ov = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %v, i8 10)\n  %fl = extractvalue { i8, i1 } %ov, 1\n  %z = zext i1 %fl to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 106i32; }
+    if (!((raw compile_ll_to_sm83("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %ov = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %v, i8 10)\n  %fl = extractvalue { i8, i1 } %ov, 1\n  %z = zext i1 %fl to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml, "neg.npk", "neg.asm")).ok)) { exit 106i32; }
+    int64:ovi = 0i64;
+    while (ovi < K_OV_OPS.len) decreases (K_OV_OPS.len - ovi) {
+        if (!(raw overflow_bit_is_right(K_OV_OPS[ovi], 8i32)))  { exit 141i32; }
+        if (!(raw overflow_bit_is_right(K_OV_OPS[ovi], 16i32))) { exit 142i32; }
+        ovi = ovi + 1i64;
+    }
+    // An overflow bit that doesn't come straight from its intrinsic (here through a `phi`)
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %k = icmp ult i8 %v, 9\n  br i1 %k, label %a, label %b\na:\n  %x = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %v, i8 10)\n  br label %j\nb:\n  %y = call { i8, i1 } @llvm.usub.with.overflow.i8(i8 %v, i8 10)\n  br label %j\nj:\n  %t = phi { i8, i1 } [ %x, %a ], [ %y, %b ]\n  %fl = extractvalue { i8, i1 } %t, 1\n  %z = zext i1 %fl to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 136i32; }
+    // A guard is part of the program: what decides it has to fit in 16 bits like any other value
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %p = zext i8 %v to i32\n  %ov = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %p, i32 32700)\n  %r = extractvalue { i32, i1 } %ov, 0\n  %fl = extractvalue { i32, i1 } %ov, 1\n  br i1 %fl, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4110)\n  unreachable\ngood:\n  store i8 1, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 137i32; }
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %p = zext i8 %v to i32\n  %ov = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %p, i32 32700)\n  %r = extractvalue { i32, i1 } %ov, 0\n  %fl = extractvalue { i32, i1 } %ov, 1\n  br i1 %fl, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4110)\n  unreachable\ngood:\n  store i8 1, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 138i32; }
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %p = zext i8 %v to i32\n  %w = add nsw i32 %p, 65500\n  %c = icmp ugt i32 %w, 65600\n  br i1 %c, label %bad, label %good\nbad:\n  call void @npk_trap(i32 -4111)\n  unreachable\ngood:\n  store i8 1, ptr %s\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 139i32; }
+    // The trap routine needs a constant error code
+    if (!(raw check_2002("declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\ndeclare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\ndeclare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\ndeclare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\ndeclare void @npk_trap(i32)\n%GameState = type { i8, i32 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  %c = icmp ugt i8 %v, 9\n  br i1 %c, label %bad, label %good\nbad:\n  %e = zext i8 %v to i32\n  call void @npk_trap(i32 %e)\n  unreachable\ngood:\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 140i32; }
 
     // R4-A3: Constant tuple `{ i1 true, i32 0 }` MUST parse as `1` (`$01`, never `0`), while multi-field struct values MUST fail `2002`!
     string:r4_bool_tup = "%GameState = type { i8 }\ndefine { i1, i32 } @npk.neg.ret_true() {\nentry:\n  ret { i1, i32 } { i1 true, i32 0 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { i1, i32 } @npk.neg.ret_true()\n  %b = extractvalue { i1, i32 } %c, 0\n  %z = zext i1 %b to i8\n  store i8 %z, ptr %s\n  ret { i32 } zeroinitializer\n}\n";

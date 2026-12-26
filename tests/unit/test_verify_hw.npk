@@ -104,6 +104,12 @@ func:main = int32(cstring[]:_~argv) {
         exit 12i32;
     }
 
+    // A failed check never returns from the handler: its two instructions are no part of the handler's cost, and the jump
+    // back to an earlier address is no loop. The compare and the branch in front of it do count (4 + 8 + 12 T).
+    int32:plain_t = raw stat_handler_wcet(false, 0i32);
+    if ((plain_t <= 0i32) || ((raw stat_handler_wcet(true, 0i32)) != (plain_t + 24i32))) { exit 28i32; }
+    if ((raw stat_handler_wcet(true, 1i32)) != (plain_t + 24i32)) { exit 29i32; }
+
     // 4. NITGB-VERIFY-005 & NITGB-VERIFY-006 + nitsm83/RGBDS symbol shield (using synthetic $12, $34 header bytes)
     CartManifest:cm = raw default_cart_manifest();
     cm.tiny_32k = false;
@@ -350,6 +356,40 @@ func:main = int32(cstring[]:_~argv) {
     }
 
     exit 0i32;
+};
+
+// Worst-case T-cycles of a small STAT handler, or -1 when it is refused. `guarded` adds one check that can fail, and
+// `trap_first` places the failing side in front of the handler's own code.
+func:stat_handler_wcet = int32(bool:guarded, int32:trap_first) never fails {
+    List<Sm83Item>:its = raw list_init::<Sm83Item>(16i64);
+    drop mir_emit_label(@its, "f_guarded_stat", true, 1i32, 1i32);
+    if (guarded) {
+        drop mir_emit_insn(@its, "cp b", 1i32, 4i32, CLOB_F, 1i32, 1i32);
+        drop mir_emit_insn(@its, "ld a, $07", 2i32, 8i32, CLOB_A, 1i32, 1i32);
+        if (trap_first == 1i32) {
+            drop mir_emit_jr(@its, Sm83Cond.NC, ".l_good", 1i32, 1i32);
+            drop mir_emit_label(@its, ".l_bad", false, 1i32, 1i32);
+            drop mir_emit_trap(@its, -4110i32, 1i32, 1i32);
+            drop mir_emit_label(@its, ".l_good", false, 1i32, 1i32);
+        } else {
+            drop mir_emit_jr(@its, Sm83Cond.C, ".l_bad", 1i32, 1i32);
+        }
+    }
+    drop mir_emit_insn(@its, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_ret(@its, true, 1i32, 1i32);
+    if (guarded && (trap_first == 0i32)) {
+        drop mir_emit_label(@its, ".l_bad", false, 1i32, 1i32);
+        drop mir_emit_trap(@its, -4110i32, 1i32, 1i32);
+    }
+    List<Sm83Fn>:hs = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@hs, Sm83Fn{
+        llvm_name: "@guarded_stat", asm_fn_sym: "f_guarded_stat", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(its)
+    });
+    List<Sm83Fn>:no_fns = raw list_init::<Sm83Fn>(1i64);
+    WcetVerifyResult:w = raw verify_all_wcet(no_fns, hs, true);
+    if ((!w.all_passed) || (w.rows.count != 1i64)) { pass -1i32; }
+    pass w.rows[0i64].wcet_tcycles;
 };
 
 func:failsafe = int32(Error:e) {

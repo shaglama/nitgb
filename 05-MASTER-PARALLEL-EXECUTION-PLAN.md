@@ -48,7 +48,7 @@ Every worker agent operates inside a strictly disjoint file set so parallel work
 | `WP-12` | Track C | `TIER-M` | `WP-01` | `src/ir/ll_lexer.npk` | `PORT-05` | Textual LLVM `20.1.8` `.ll` line tokenizer supporting `%ssa`, `@"quoted"`, `c"bytes"`, `!dbg`, and `#dbg_value`. |
 | `WP-13` | Track C | `TIER-H` | `WP-12` | `src/ir/ll_globals.npk` | `PORT-05` | Parse LLVM global constants (`private unnamed_addr constant [N x i8/i16/i64]`, struct tables) into `ROM0`/`ROMX` read-only data descriptors and `WRAM0` zero-init descriptors. |
 | `WP-14` | Track C | `TIER-H` | `WP-12` | `src/ir/ll_reader.npk` | `PORT-05` | Parse post-`opt` LLVM `20.1.8` functions, basic blocks, `phi` nodes, arithmetic/comparison/branch instructions, and DWARF `!DILocation` spans (`SourceLoc`). |
-| `WP-15` | Track C | `TIER-M` | `WP-13`, `WP-14` | `src/ir/ll_narrow.npk` | `PORT-05` | Narrow `npkc`-emitted `i64` array indices and 64-bit `ptr` GEPs into 16-bit SM83 addresses (`i16`) and elide post-verification `@npk_trap` branches. |
+| `WP-15` | Track C | `TIER-M` | `WP-13`, `WP-14` | `src/ir/ll_narrow.npk` | `PORT-05` | Narrow `npkc`-emitted `i64` array indices and 64-bit `ptr` GEPs into 16-bit SM83 addresses (`i16`) and lower overflow bits, keeping every `@npk_trap` guard that is not proven. |
 | `WP-16` | Track C | `TIER-M` | `WP-14`, `WP-15` | `src/ir/ll_validate.npk` | `PORT-05` | Enforce Freestanding Game Subset (`NitGbDiagCode::UnsupportedIrOp` for heap/float/indirect/unresolved calls) with `.npk` line/column spans. |
 
 ### Stage 2 — 5-Root Preemption Call-Graph, Static `UNION` Frames, `NitGbABI v1` & Host Simulator (`8` Parallel WPs)

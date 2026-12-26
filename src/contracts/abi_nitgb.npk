@@ -26,7 +26,7 @@ pub Rules<int32>:r_wram_bytes = { $ >= 0i32, $ <= 8192i32 };
 
 // HRAM layout ($FF80..$FFFE = 127 bytes):
 //   $FF80..$FF89 (10B) : HRAM OAM DMA routine (`LOAD "HRAM_OamDma", HRAM[$FF80]`)
-//   $FF8A..$FF8D (4B)  : Runtime state (`h_cur_rom_bank`, `h_bcall_arg_a`, `h_bcall_ret_a`, `h_vblank_done`)
+//   $FF8A..$FF8D (4B)  : Runtime state (`h_cur_rom_bank`, `h_bcall_arg_a` = `h_trap_code`, `h_bcall_ret_a`, `h_vblank_done`)
 //   $FF8E..$FFFE (113B): Disjoint per-root hot static-frame scratch pools (`10 + 4 + 113 = 127` B)!
 pub fixed int32:HRAM_SCRATCH_CAP = 113i32;
 pub fixed int32:WRAM0_DMG_CAP    = 8192i32; // `--dmg` flat WRAM0 $C000..$DFFF
