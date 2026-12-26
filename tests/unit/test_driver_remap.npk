@@ -6,9 +6,42 @@ use "../../lib/nsys.npk".{sys_pid_tag};
 use "../../lib/nproc.npk".*;
 use "../../src/core/intern.npk".*;
 use "../../src/core/json_report.npk".*;
+use "../../src/core/npk_spans.npk".*;
+use "../../src/compile_api.npk".*;
 use "../../driver/diag_remap.npk".*;
 use "../../driver/logo_patch.npk".*;
 use "../../driver/pipeline.npk".{create_private_tmpdir, unlink_if_exists, rmdir_if_exists};
+
+func:write_text = bool(string:path, string:text) never fails {
+    Result<cstring>:cp = to_cstring(path);
+    if (cp.is_error) { pass false; }
+    Result<NIL>:wr = write_file(cp.value, text);
+    pass (!wr.is_error);
+};
+
+// Every row of `section` points at `file`:`line`:`col`, and there is at least one.
+func:section_is_at = bool(List<SourceMapRow>:smap, string:section, string:file, int32:line, int32:col) never fails {
+    int32:rows = 0i32;
+    int64:i = 0i64;
+    while (i < smap.count) decreases (smap.count - i) {
+        if (string_equals(smap[i].section_name, section)) {
+            if (!string_equals(smap[i].npk_file, file)) { pass false; }
+            if ((smap[i].npk_line != line) || (smap[i].npk_col != col)) { pass false; }
+            rows = rows + 1i32;
+        }
+        i = i + 1i64;
+    }
+    pass (rows > 0i32);
+};
+
+func:first_asm_line_of = int32(List<SourceMapRow>:smap, string:section) never fails {
+    int64:i = 0i64;
+    while (i < smap.count) decreases (smap.count - i) {
+        if (string_equals(smap[i].section_name, section)) { pass smap[i].asm_line; }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
 
 func:main = int32(cstring[]:_~argv) {
     // 1. `FILE:LINE:COLUMN` remapping + verbatim pass-through of unlocated/continuation/summary lines
@@ -96,6 +129,44 @@ func:main = int32(cstring[]:_~argv) {
     if ((!a1.valid) || a1.logo_zeroed_48b) {
         exit 27i32;
     }
+
+    // 4. The source map of a real lowering: each function at its own file and declaration, not the entry file at 1:1
+    string:cart_p = string_concat(tdir, "/cart.npk");
+    string:pad_p  = string_concat(tdir, "/pad.npk");
+    string:gfx_p  = string_concat(tdir, "/gfx.npk");
+    defer {
+        drop unlink_if_exists(cart_p);
+        drop unlink_if_exists(pad_p);
+        drop unlink_if_exists(gfx_p);
+    }
+    // `gfx.npk` is reached only through `pad.npk`; `mix` is named in a comment and as a parameter before its declaration
+    if (!(raw write_text(cart_p, "mod:cart;\n\nuse \"./pad.npk\".*;\n\npub func:on_update = NIL(S->:s) never fails {\n};\npub func:on_vblank = NIL(S->:s) never fails {\n};\n"))) { exit 28i32; }
+    if (!(raw write_text(pad_p, "mod:pad;\npub use \"./gfx.npk\".*;\n// func:mix = old\nfunc:other = int8(int8:mix) never fails {\n};\n  pub func:mix = int8(int8:x) never fails {\n};\nfunc:mixer = int8() never fails {\n};\n"))) { exit 29i32; }
+    if (!(raw write_text(gfx_p, "mod:gfx;\npub Rules<uint8>:r_low = { $ < 40u8 };\nmod:inner = {\n    pub func:deep = int8(int8:x) never fails {\n    };\n};\n"))) { exit 30i32; }
+
+    string:toml = "[package]\nname = \"spans\"\nentry = \"cart.npk\"\n[cartridge]\ntitle = \"SPANS\"\nmbc = \"rom_only\"\nrom_banks = 2\n";
+    string:ir = "define { i8, i32 } @npk.pad.mix(i8 %x) {\nentry:\n  %r = add i8 %x, 1\n  %t = insertvalue { i8, i32 } zeroinitializer, i8 %r, 0\n  ret { i8, i32 } %t\n}\ndefine { i8, i32 } @npk.gfx.inner.deep(i8 %x) {\nentry:\n  %r = add i8 %x, 2\n  %t = insertvalue { i8, i32 } zeroinitializer, i8 %r, 0\n  ret { i8, i32 } %t\n}\ndefine i8 @npk.gfx.r_low(i8 %x) {\nentry:\n  %r = add i8 %x, 3\n  ret i8 %r\n}\ndefine { i8, i32 } @npk.lost.gone(i8 %x) {\nentry:\n  %r = add i8 %x, 4\n  %t = insertvalue { i8, i32 } zeroinitializer, i8 %r, 0\n  ret { i8, i32 } %t\n}\ndefine { i32 } @npk.cart.on_update(ptr %s) {\nentry:\n  %a = call { i8, i32 } @npk.pad.mix(i8 3)\n  %b = call { i8, i32 } @npk.gfx.inner.deep(i8 3)\n  %c = call i8 @npk.gfx.r_low(i8 3)\n  %d = call { i8, i32 } @npk.lost.gone(i8 3)\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.cart.on_vblank(ptr %s) {\nentry:\n  %a = call { i8, i32 } @npk.pad.mix(i8 3)\n  ret { i32 } zeroinitializer\n}\n";
+
+    List<NpkSource>:srcs = raw load_npk_sources(string_concat(tdir, "/./cart.npk"));
+    if (srcs.count != 3i64) { exit 31i32; }
+    CoreCompileOutput:cart = raw compile_ll_with_sources_to_sm83(ir, "", toml, cart_p, "spans.asm", srcs);
+    if (!cart.ok) { exit 32i32; }
+
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__cart__on_uupdate", cart_p, 5i32, 1i32))) { exit 33i32; }
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__pad__mix", pad_p, 6i32, 3i32))) { exit 34i32; }
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__gfx__inner__deep", gfx_p, 4i32, 5i32))) { exit 35i32; }
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__gfx__r_ulow", gfx_p, 2i32, 1i32))) { exit 36i32; }
+    // The VBlank clone of `mix` is still `mix`, and the generated wrapper points at its hook
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__pad__mix_u_ur_uvbl", pad_p, 6i32, 3i32))) { exit 37i32; }
+    if (!(raw section_is_at(cart.report.source_map, "ROM0_Isr_VBlank", cart_p, 7i32, 1i32))) { exit 38i32; }
+    // A module no source file was found for keeps its own name, never the entry file's
+    if (!(raw section_is_at(cart.report.source_map, "Code_f_npk__lost__gone", "lost.npk", 1i32, 1i32))) { exit 39i32; }
+
+    // An assembler error inside `mix` comes back as a place in `pad.npk`
+    int32:mix_ln = raw first_asm_line_of(cart.report.source_map, "Code_f_npk__pad__mix");
+    string:asm_err = string_concat("spans.asm:", string_concat(int_to_string(mix_ln => int64), ":5: error: bad operand\n"));
+    string:at_mix = raw remap_assembler_stderr(asm_err, cart.report.source_map);
+    if ((raw find_sub_from(at_mix, string_concat(pad_p, ":6:3: error: bad operand [asm line "), 0i64)) != 0i64) { exit 40i32; }
 
     exit 0i32;
 };

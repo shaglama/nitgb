@@ -16,7 +16,8 @@ use "../src/core/span_fmt.npk".*;
 use "../src/core/json_report.npk".*;
 use "../src/ir/ll_reader.npk".{extract_raw_ll_state_bytes};
 use "../src/verify/sym_audit.npk".{audit_postlink_sym_cross_bank_calls};
-use "../src/compile_api.npk".{CoreCompileOutput, compile_ll_with_raw_to_sm83};
+use "../src/core/npk_spans.npk".{load_npk_sources};
+use "../src/compile_api.npk".{CoreCompileOutput, compile_ll_with_sources_to_sm83};
 use "./diag_remap.npk".*;
 use "./logo_patch.npk".*;
 use "./nikos_bridge.npk".*;
@@ -471,7 +472,7 @@ pub async func:execute_nitgb_pipeline = int32(BuildOptions:opts) {
     }
 
     // Stage 3: In-process `nitgb-core` SM83 lowering + `nitgb-verify` (`NITGB-VERIFY-001`..`007`)
-    CoreCompileOutput:core_res = raw compile_ll_with_raw_to_sm83(opt_ll_txt, raw_ll_txt, tm_txt, entry_path, asm_out);
+    CoreCompileOutput:core_res = raw compile_ll_with_sources_to_sm83(opt_ll_txt, raw_ll_txt, tm_txt, entry_path, asm_out, raw load_npk_sources(entry_path));
 
     if (opts.report_dir.len > 0i64) {
         if (!(raw write_core_reports(opts.report_dir, core_res))) {

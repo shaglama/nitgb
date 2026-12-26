@@ -5,6 +5,7 @@ mod:nitgb_core;
 
 use "./core/manifest.npk".*;
 use "./core/span_fmt.npk".*;
+use "./core/npk_spans.npk".{npk_dir_of, load_npk_sources};
 use "./compile_api.npk".*;
 
 func:arg_str = string(cstring:cs) never fails {
@@ -54,6 +55,7 @@ async func:main = int32(cstring[]:argv) {
     string:raw_ll_p  = "";
     string:rep_dir   = "";
     string:origin    = "";
+    string:src_entry = "";
 
     int64:ai = 4i64;
     while (ai < argv.len) decreases (argv.len - ai) {
@@ -70,6 +72,7 @@ async func:main = int32(cstring[]:argv) {
         }
         if (string_equals(fl, "--origin") && ((ai + 1i64) < argv.len)) {
             origin = raw arg_str(argv[ai + 1i64]);
+            src_entry = string_concat(origin, "");
             ai = ai + 2i64;
             continue;
         }
@@ -108,7 +111,9 @@ async func:main = int32(cstring[]:argv) {
         origin = string_concat(cm_tmp.entry_npk, "");
     }
 
-    CoreCompileOutput:res = raw compile_ll_with_raw_to_sm83(ll_txt, raw_ll_txt, tm_txt, origin, asm_path);
+    // The manifest's `entry` is relative to the manifest; an `--origin` is relative to the caller.
+    if (src_entry.len == 0i64) { src_entry = string_concat(raw npk_dir_of(toml_path), origin); }
+    CoreCompileOutput:res = raw compile_ll_with_sources_to_sm83(ll_txt, raw_ll_txt, tm_txt, origin, asm_path, raw load_npk_sources(src_entry));
 
     if (rep_dir.len > 0i64) {
         if (!((await write_checked(string_concat(rep_dir, "/wcet_report.json"), res.report.wcet_json)) ?| false)) { exit 3i32; }
