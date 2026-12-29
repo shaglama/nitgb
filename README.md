@@ -67,7 +67,7 @@ Toolchain binaries are discovered automatically on `PATH` and can be overridden 
 
 ## 4. Quickstart & Full-Stack Verification
 
-Run the entire 7-gate build (`check_nitgb_plan.py` + `phase0-seed/verify_seed.sh`, freestanding static `nitgb-core` `-O0`/`-O2` + `nitgb`, 5 unit suites + `NITPICK-TYPE-080` capability-token privacy & I/O checks, 6 Trophy Cartridges, `-O0 == opt -O2` byte-identical `.asm` across all 6 cartridges, `NIKOS` single-call hook harness check, and all 3 `PyBoy 2.9.1` / assembler oracles):
+Run the entire 7-gate build (`check_nitgb_plan.py` + `phase0-seed/verify_seed.sh`, freestanding static `nitgb-core` `-O0`/`-O2` + `nitgb`, 5 unit suites + `NITPICK-TYPE-080` capability-token privacy & I/O checks, 6 Trophy Cartridges, `-O0 == opt -O2` byte-identical `.asm` across all 6 cartridges, `NIKOS` single-call hook harness check, and all 4 `PyBoy 2.9.1` / `nitdmg` / assembler oracles):
 
 ```bash
 bash scripts/ci_full_stack.sh
