@@ -1,0 +1,5 @@
+# PyBoy 2.9.1 and its dependencies for Python 3.12, installed with --require-hashes.
+pyboy==2.9.1 --hash=sha256:41d190d39c556140aa4d440ec23ff5441cbab4f61150a7b382314f2f0249f642
+numpy==2.6.0 --hash=sha256:9c1737987e8ec612b39a357447e3a6a4d5dbb385b05aa234ea913b2dacd3ecf4
+PySDL2==0.9.17 --hash=sha256:fe923dbf5c7b27bbc1eb2bf58abfa793f8f13fd7ae8b27b1bc2de49920bcbd41
+pysdl2-dll==2.32.10 --hash=sha256:12b136c38114ae0f8a85453a879795ba5d61663d98673ba19c36c3008ff00353

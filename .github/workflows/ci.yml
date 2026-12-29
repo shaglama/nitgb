@@ -1,0 +1,46 @@
+# The full-stack gates (scripts/ci_full_stack.sh) on a GitHub-hosted runner.
+# Tools come from .github/ci/pins.env and are checked by sha256; nothing here uses a secret.
+# NIKOS (gate 6) is not available on hosted runners, so it is skipped with NITGB_ALLOW_NO_NIKOS=1.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Tool cache (keyed by the compiler commit and the CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/nitgb-tools
+          key: nitgb-tools-ubuntu-24.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('.github/ci/**') }}
+
+      - name: Set up pinned tools
+        run: bash .github/ci/setup-tools.sh "$HOME/nitgb-tools"
+
+      - name: Full-stack gates
+        run: |
+          source "$HOME/nitgb-tools/env.sh"
+          bash scripts/ci_full_stack.sh
