@@ -387,6 +387,93 @@ func:main = int32(cstring[]:_~argv) {
         exit 29i32;
     }
 
+    // N2: Large branching StatRoot (`2^12 = 4,096` paths through 12 diamonds to `.l_whb_0`, plus a slow path skipping `.l_whb_0`):
+    //   - Previously, `stat_path_max_span` stopped at `step_lim = n*8+16` before exploring the skip path and under-counted it as 28 T.
+    //   - With fixed-point DP, the 124 T wait-skipping path MUST be caught and rejected (`1003`), while its 76 T control twin MUST pass with 76 T!
+    List<Sm83Item>:big_stat_fail = raw list_init::<Sm83Item>(64i64);
+    drop mir_emit_label(@big_stat_fail, "f_stat_big_fail", true, 1i32, 1i32);
+    drop mir_emit_jr(@big_stat_fail, Sm83Cond.NZ, ".l_diamonds_0", 1i32, 1i32); // 12 T
+    int32:bi_f = 0i32;
+    while (bi_f < 6i32) decreases (6i32 - bi_f) {
+        drop mir_emit_insn(@big_stat_fail, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32); // 6 * 12 = 72 T
+        bi_f = bi_f + 1i32;
+    }
+    drop mir_emit_jr(@big_stat_fail, Sm83Cond.Always, ".l_big_after", 1i32, 1i32); // 12 T -> 96 T before .l_big_after
+    drop mir_emit_label(@big_stat_fail, ".l_diamonds_0", false, 1i32, 1i32);
+    int32:di_f = 0i32;
+    while (di_f < 12i32) decreases (12i32 - di_f) {
+        string:dlbl = string_concat(".l_dj_", int_to_string(di_f => int64));
+        drop mir_emit_jr(@big_stat_fail, Sm83Cond.NZ, dlbl, 1i32, 1i32);
+        drop mir_emit_insn(@big_stat_fail, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+        drop mir_emit_label(@big_stat_fail, dlbl, false, 1i32, 1i32);
+        di_f = di_f + 1i32;
+    }
+    drop mir_emit_label(@big_stat_fail, ".l_whb_0", false, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_fail, "ldh a, [$FF41]", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_fail, "and $03", 2i32, 8i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@big_stat_fail, Sm83Cond.NZ, ".l_whb_0", 1i32, 1i32);
+    drop mir_emit_label(@big_stat_fail, ".l_big_after", false, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_fail, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_ret(@big_stat_fail, true, 1i32, 1i32); // +28 T -> total skip path = 124 T > 80 T
+    List<Sm83Fn>:big_fail_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@big_fail_list, Sm83Fn{
+        llvm_name: "@stat_big_fail", asm_fn_sym: "f_stat_big_fail", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(big_stat_fail)
+    });
+    WcetVerifyResult:w_big_fail = raw verify_all_wcet(empty_fns, big_fail_list, true);
+    if (w_big_fail.all_passed || (w_big_fail.diags.count == 0i64) || (w_big_fail.diags[0i64].code != 1003i32) || (w_big_fail.rows[0i64].wcet_tcycles != 124i32)) {
+        exit 60i32;
+    }
+
+    // N2 control: same 12-diamond `2^12 = 4,096`-path ISR where the wait-skipping path totals 76 T <= 80 T MUST pass with exact 76 T
+    List<Sm83Item>:big_stat_ok = raw list_init::<Sm83Item>(64i64);
+    drop mir_emit_label(@big_stat_ok, "f_stat_big_ok", true, 1i32, 1i32);
+    drop mir_emit_jr(@big_stat_ok, Sm83Cond.NZ, ".l_diamonds_0", 1i32, 1i32); // 12 T
+    drop mir_emit_insn(@big_stat_ok, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32); // 12 T
+    drop mir_emit_insn(@big_stat_ok, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32); // 12 T
+    drop mir_emit_jr(@big_stat_ok, Sm83Cond.Always, ".l_big_after", 1i32, 1i32); // 12 T -> 48 T before .l_big_after
+    drop mir_emit_label(@big_stat_ok, ".l_diamonds_0", false, 1i32, 1i32);
+    int32:di_ok = 0i32;
+    while (di_ok < 12i32) decreases (12i32 - di_ok) {
+        string:dlbl2 = string_concat(".l_dj_", int_to_string(di_ok => int64));
+        drop mir_emit_jr(@big_stat_ok, Sm83Cond.NZ, dlbl2, 1i32, 1i32);
+        drop mir_emit_insn(@big_stat_ok, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+        drop mir_emit_label(@big_stat_ok, dlbl2, false, 1i32, 1i32);
+        di_ok = di_ok + 1i32;
+    }
+    drop mir_emit_label(@big_stat_ok, ".l_whb_0", false, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_ok, "ldh a, [$FF41]", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_ok, "and $03", 2i32, 8i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@big_stat_ok, Sm83Cond.NZ, ".l_whb_0", 1i32, 1i32);
+    drop mir_emit_label(@big_stat_ok, ".l_big_after", false, 1i32, 1i32);
+    drop mir_emit_insn(@big_stat_ok, "ldh [$FF43], a", 2i32, 12i32, 0u8, 1i32, 1i32);
+    drop mir_emit_ret(@big_stat_ok, true, 1i32, 1i32); // +28 T -> total skip path = 76 T <= 80 T
+    List<Sm83Fn>:big_ok_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@big_ok_list, Sm83Fn{
+        llvm_name: "@stat_big_ok", asm_fn_sym: "f_stat_big_ok", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(big_stat_ok)
+    });
+    WcetVerifyResult:w_big_ok = raw verify_all_wcet(empty_fns, big_ok_list, true);
+    if ((!w_big_ok.all_passed) || (w_big_ok.rows[0i64].wcet_tcycles != 76i32)) {
+        exit 61i32;
+    }
+
+    // N2 fail-closed: an uncaught non-`.l_` backward cycle in StatRoot must fail closed with `1003` instead of under-counting
+    List<Sm83Item>:cyc_stat = raw list_init::<Sm83Item>(8i64);
+    drop mir_emit_label(@cyc_stat, "f_stat_cyc", true, 1i32, 1i32);
+    drop mir_emit_insn(@cyc_stat, "nop", 1i32, 4i32, 0u8, 1i32, 1i32);
+    drop mir_emit_jr(@cyc_stat, Sm83Cond.NZ, "f_stat_cyc", 1i32, 1i32);
+    drop mir_emit_ret(@cyc_stat, true, 1i32, 1i32);
+    List<Sm83Fn>:cyc_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@cyc_list, Sm83Fn{
+        llvm_name: "@stat_cyc", asm_fn_sym: "f_stat_cyc", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(cyc_stat)
+    });
+    WcetVerifyResult:w_cyc = raw verify_all_wcet(empty_fns, cyc_list, true);
+    if (w_cyc.all_passed || (w_cyc.diags.count == 0i64) || (w_cyc.diags[0i64].code != 1003i32)) {
+        exit 62i32;
+    }
+
     // Cross-bank `jp f_*` must fail pre-link NITGB-VERIFY-006, same as `call`.
     List<Sm83Item>:jp_items = raw list_init::<Sm83Item>(4i64);
     drop mir_emit_jr(@jp_items, Sm83Cond.Always, "f_sector2_fn", 10i32, 3i32);

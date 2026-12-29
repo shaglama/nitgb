@@ -78,74 +78,118 @@ func:callee_memo_of = FnCostMemo(string:sym, List<Sm83Fn>:all_fns, List<FnCostMe
     pass FnCostMemo{ tcycles: 0i32, pre_wait_tcycles: 0i32, has_wait: false, has_dma: false, has_unbounded_loop: false };
 };
 
-// Longest wait-to-wait (or wait-to-ret) span on the StatRoot CFG. Wait-loop back-edges are not followed;
-// a wait that a branch can skip does not split the 80 T window.
-func:stat_path_max_span = int64(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnCostMemo>:callee_costs) never fails {
+func:relax_stat_edge = NIL(
+    List<int64>->:best_in,
+    int64:dst,
+    int64:cand,
+    int64->:best_out,
+    bool->:changed
+) never fails {
+    int64:c = cand;
+    if (c > 100000i64) { c = 100000i64; }
+    if ((dst < 0i64) || (dst >= best_in.count)) {
+        if (c > (<-best_out)) { <-best_out = c; }
+        pass NIL;
+    }
+    if (c > (<-best_in)[dst]) {
+        (<-best_in)[dst] = c;
+        <-changed = true;
+    }
+    pass NIL;
+};
+
+// Exact longest wait-to-wait (or wait-to-ret) span on the StatRoot CFG via monotone fixed-point DP over `best_in[0..n-1]`.
+// Runs in O(n) on forward DAGs regardless of exponential diamond path counts, never stops early with an under-count, and
+// fails closed (`out_limit_hit = true`, returning 100000) if a cycle prevents convergence within `n + 2` passes.
+func:stat_path_max_span = int64(
+    Sm83Fn:sf,
+    List<Sm83Fn>:all_fns,
+    List<FnCostMemo>:callee_costs,
+    bool->:out_limit_hit
+) never fails {
+    <-out_limit_hit = false;
     int64:n = sf.items.count;
     if (n <= 0i64) { pass 0i64; }
-    List<int64>:wl_idx = raw list_init::<int64>(8i64);
-    List<int64>:wl_span = raw list_init::<int64>(8i64);
-    drop list_push(@wl_idx, 0i64);
-    drop list_push(@wl_span, 0i64);
+
+    List<int64>:best_in = raw list_init::<int64>(n + 1i64);
+    int64:bi = 0i64;
+    while (bi < n) decreases (n - bi) {
+        drop list_push(@best_in, -1i64);
+        bi = bi + 1i64;
+    }
+    best_in[0i64] = 0i64;
+
     int64:best = 0i64;
-    int64:steps = 0i64;
-    int64:step_lim = (n * 8i64) + 16i64;
-    while ((wl_idx.count > 0i64) && (steps < step_lim)) decreases (step_lim - steps) {
-        steps = steps + 1i64;
-        int64:last = wl_idx.count - 1i64;
-        int64:idx = wl_idx[last];
-        int64:span = wl_span[last];
-        discard(raw list_pop(@wl_idx));
-        discard(raw list_pop(@wl_span));
-        if ((idx < 0i64) || (idx >= n)) {
-            if (span > best) { best = span; }
-            continue;
-        }
-        int64:next_span = span;
-        if (sf.items[idx].kind == Sm83ItemKind.Insn) {
-            next_span = next_span + (sf.items[idx].tcycles => int64);
-            if (sf.items[idx].triggers_oam_dma) {
-                next_span = next_span + 648i64;
-            } else {
-                if (sf.items[idx].is_call) {
-                    FnCostMemo:cm = raw callee_memo_of(sf.items[idx].callee_sym, all_fns, callee_costs);
-                    if (cm.has_wait) {
-                        next_span = next_span + (cm.pre_wait_tcycles => int64);
-                        if (next_span > best) { best = next_span; }
-                        next_span = cm.tcycles => int64;
-                    } else {
-                        next_span = next_span + (cm.tcycles => int64);
+    int64:max_passes = n + 2i64;
+    int64:passes = 0i64;
+    bool:changed = true;
+    while (changed && (passes < max_passes)) decreases (max_passes - passes) {
+        passes = passes + 1i64;
+        changed = false;
+        int64:idx = 0i64;
+        while (idx < n) decreases (n - idx) {
+            int64:span = best_in[idx];
+            if (span < 0i64) {
+                idx = idx + 1i64;
+                continue;
+            }
+            int64:next_span = span;
+            if (sf.items[idx].kind == Sm83ItemKind.Insn) {
+                next_span = next_span + (sf.items[idx].tcycles => int64);
+                if (sf.items[idx].triggers_oam_dma) {
+                    next_span = next_span + 648i64;
+                } else {
+                    if (sf.items[idx].is_call) {
+                        FnCostMemo:cm = raw callee_memo_of(sf.items[idx].callee_sym, all_fns, callee_costs);
+                        if (cm.has_wait) {
+                            int64:pre_s = next_span + (cm.pre_wait_tcycles => int64);
+                            if (pre_s > 100000i64) { pre_s = 100000i64; }
+                            if (pre_s > best) { best = pre_s; }
+                            next_span = cm.tcycles => int64;
+                        } else {
+                            next_span = next_span + (cm.tcycles => int64);
+                        }
                     }
                 }
-            }
-            if (next_span > 100000i64) { next_span = 100000i64; }
-            if (raw is_wait_loop_branch(sf.items[idx].is_branch, sf.items[idx].target_label)) {
-                // Stay in the wait loop without charging the 80 T window; fall through to post-wait with span 0.
-                drop list_push(@wl_idx, idx + 1i64);
-                drop list_push(@wl_span, 0i64);
-                continue;
-            }
-            if (sf.items[idx].is_ret) {
-                if (next_span > best) { best = next_span; }
-                continue;
-            }
-            if (sf.items[idx].is_branch) {
-                int64:tgt = raw mir_label_index(sf, sf.items[idx].target_label);
-                if (sf.items[idx].cond != Sm83Cond.Always) {
-                    drop list_push(@wl_idx, idx + 1i64);
-                    drop list_push(@wl_span, next_span);
+                if (next_span > 100000i64) { next_span = 100000i64; }
+                if (raw is_wait_loop_branch(sf.items[idx].is_branch, sf.items[idx].target_label)) {
+                    // Stay in the wait loop without charging the 80 T window; fall through to post-wait with span 0.
+                    drop relax_stat_edge(@best_in, idx + 1i64, 0i64, @best, @changed);
+                    idx = idx + 1i64;
+                    continue;
                 }
-                if (tgt >= 0i64) {
-                    drop list_push(@wl_idx, tgt);
-                    drop list_push(@wl_span, next_span);
-                } else {
+                if (sf.items[idx].is_branch && (raw str_starts(sf.items[idx].target_label, ".l_trap_"))) {
+                    // Local trap halt loops never return to the handler.
+                    idx = idx + 1i64;
+                    continue;
+                }
+                if (sf.items[idx].is_ret) {
                     if (next_span > best) { best = next_span; }
+                    idx = idx + 1i64;
+                    continue;
                 }
-                continue;
+                if (sf.items[idx].is_branch) {
+                    int64:tgt = raw mir_label_index(sf, sf.items[idx].target_label);
+                    if (sf.items[idx].cond != Sm83Cond.Always) {
+                        drop relax_stat_edge(@best_in, idx + 1i64, next_span, @best, @changed);
+                    }
+                    if (tgt >= 0i64) {
+                        drop relax_stat_edge(@best_in, tgt, next_span, @best, @changed);
+                    } else {
+                        if (next_span > best) { best = next_span; }
+                    }
+                    idx = idx + 1i64;
+                    continue;
+                }
             }
+            drop relax_stat_edge(@best_in, idx + 1i64, next_span, @best, @changed);
+            idx = idx + 1i64;
         }
-        drop list_push(@wl_idx, idx + 1i64);
-        drop list_push(@wl_span, next_span);
+    }
+    if (changed) {
+        // Did not converge within `n + 2` passes (unbounded cycle): fail closed rather than under-counting.
+        <-out_limit_hit = true;
+        pass 100000i64;
     }
     pass best;
 };
@@ -336,9 +380,15 @@ func:compute_fn_self_cost = FnCostMemo(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnC
 
     // Path-sensitive StatRoot spans: a wait that is not on every path must not split the 80 T window.
     if ((sf.root == RootKind.StatRoot) && (!saw_unbounded)) {
-        int64:path_max = raw stat_path_max_span(sf, all_fns, callee_costs);
-        if (path_max > total64) { total64 = path_max; }
-        if (total64 > 100000i64) { total64 = 100000i64; }
+        bool:stat_limit_hit = false;
+        int64:path_max = raw stat_path_max_span(sf, all_fns, callee_costs, @stat_limit_hit);
+        if (stat_limit_hit) {
+            saw_unbounded = true;
+            total64 = 100000i64;
+        } else {
+            if (path_max > total64) { total64 = path_max; }
+            if (total64 > 100000i64) { total64 = 100000i64; }
+        }
     }
 
     pass FnCostMemo{
