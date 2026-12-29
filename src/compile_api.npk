@@ -5,6 +5,7 @@ mod:compile_api;
 
 use "./core/manifest.npk".*;
 use "./core/span_fmt.npk".*;
+use "./core/npk_spans.npk".*;
 use "./ir/ll_reader.npk".*;
 use "./ir/ll_narrow.npk".*;
 use "./ir/ll_validate.npk".*;
@@ -22,12 +23,14 @@ pub struct:CoreCompileOutput = {
     HwVerifyReport:report;
 };
 
-pub func:compile_ll_with_raw_to_sm83 = CoreCompileOutput(
+// `srcs` (`load_npk_sources`) gives each function its `.npk` file and declaration line in the source map.
+pub func:compile_ll_with_sources_to_sm83 = CoreCompileOutput(
     string:ll_text,
     string:raw_ll_text,
     string:toml_text,
     string:origin_npk,
-    string:asm_out_path
+    string:asm_out_path,
+    List<NpkSource>:srcs
 ) never fails {
     List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(8i64);
     CartManifest:cm = raw parse_cart_manifest(toml_text);
@@ -105,7 +108,7 @@ pub func:compile_ll_with_raw_to_sm83 = CoreCompileOutput(
         bi = bi + 1i64;
     }
 
-    EmittedProgram:ep = raw emit_sm83_program(m2, cm, cg1, fp, sigs, bp);
+    EmittedProgram:ep = raw emit_sm83_program(m2, cm, cg1, fp, sigs, bp, srcs);
     HwVerifyReport:rep = raw run_hw_verifier(ep, cm, fp, diags, origin_npk, asm_out_path);
 
     pass CoreCompileOutput{
@@ -113,6 +116,17 @@ pub func:compile_ll_with_raw_to_sm83 = CoreCompileOutput(
         asm_text: string_concat(ep.asm_text, ""),
         report: move(rep)
     };
+};
+
+pub func:compile_ll_with_raw_to_sm83 = CoreCompileOutput(
+    string:ll_text,
+    string:raw_ll_text,
+    string:toml_text,
+    string:origin_npk,
+    string:asm_out_path
+) never fails {
+    List<NpkSource>:no_srcs = raw list_init::<NpkSource>(1i64);
+    pass (raw compile_ll_with_sources_to_sm83(ll_text, raw_ll_text, toml_text, origin_npk, asm_out_path, no_srcs));
 };
 
 pub func:compile_ll_to_sm83 = CoreCompileOutput(
