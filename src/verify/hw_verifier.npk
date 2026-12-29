@@ -116,6 +116,9 @@ pub func:run_hw_verifier = HwVerifyReport(
     List<CompilerDiag>:rg = raw verify_rom0_logo_and_banking(ep.asm_text, cm, fp, ep.sm83_fns, origin_npk);
     drop append_diags(@all_diags, rg);
 
+    List<CompilerDiag>:cp = raw verify_crt0_required_parts(ep.asm_text, origin_npk);
+    drop append_diags(@all_diags, cp);
+
     List<CompilerDiag>:sa = raw audit_emitted_asm_syntax(ep.asm_text, origin_npk);
     drop append_diags(@all_diags, sa);
 
