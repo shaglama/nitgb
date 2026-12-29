@@ -101,7 +101,7 @@ opt --passes="function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombin
 Properties of this pipeline on `npkc --extra-picky=no-wildx` output:
 - Preserves every `@npk.hw.nitgb_hw_*` MMIO/PPU/APU/DMA intrinsic call in exact program order (because `ipsccp` and function inlining are omitted).
 - Promotes `alloca` struct/scalar temporaries into scalar SSA registers with `phi` nodes and structured `getelementptr` operations.
-- Leaves `@npk_trap` / `@npk_chain_reset` assertion blocks intact in `raw.ll` so `--nikos` (`ikos-analyzer`) can check the single-call hook harness over `raw.ll`. SM83 lowering keeps those trap blocks and emits a `di` + `.l_trap_*` halt loop.
+- Leaves `@npk_trap` / `@npk_chain_reset` assertion blocks intact in `raw.ll` for `--nikos` (`ikos-analyzer`), which checks the single-call hook harness over `raw.ll`, and for SM83 lowering, which keeps every non-proven check (including live 8/16-bit overflow bits): a failed check loads its error code into `A` and jumps to the shared `ROM0` routine `f_nitgb_trap`. Because the analyzed IR and the cartridge share the same runtime checks, a "safe" result covers the cartridge within the single-call scope.
 
 ---
 

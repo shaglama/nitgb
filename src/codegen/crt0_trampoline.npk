@@ -429,7 +429,19 @@ pub func:emit_crt0_and_runtime_asm = string(
         drop strbuf_line(@sb, "");
     }
 
-    // 6. Dedicated 256-byte Hardware Interrupt/Call Return Stack at `$DF00..$DFFF`
+    // 6. Shared trap routine: every failed check loads its error code into `A` and jumps here, from any bank or ISR.
+    //    It stops interrupts, keeps the code in `h_trap_code`, sets the background palette to black and stays put.
+    drop strbuf_line(@sb, "SECTION \"ROM0_Trap\", ROM0");
+    drop strbuf_line(@sb, "f_nitgb_trap::");
+    drop strbuf_line(@sb, "    di");
+    drop strbuf_line(@sb, "    ldh [h_trap_code], a");
+    drop strbuf_line(@sb, "    ld a, $FF");
+    drop strbuf_line(@sb, "    ldh [$FF47], a");
+    drop strbuf_line(@sb, ".l_trap_hold:");
+    drop strbuf_line(@sb, "    jr .l_trap_hold");
+    drop strbuf_line(@sb, "");
+
+    // 7. Dedicated 256-byte Hardware Interrupt/Call Return Stack at `$DF00..$DFFF`
     drop strbuf_line(@sb, "SECTION \"WRAM_HwStack\", WRAM0[$DF00]");
     drop strbuf_line(@sb, "v_stack_bottom::");
     drop strbuf_line(@sb, "    ds 256");
