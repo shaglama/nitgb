@@ -485,6 +485,14 @@ func:main = int32(cstring[]:_~argv) {
     // Returning a banked-constant pointer must be refused.
     if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { ptr, i32 } @npk.neg.romx_b2_retp() {\nentry:\n  %r = insertvalue { ptr, i32 } zeroinitializer, ptr @npk.neg.romx_b2_lut, 0\n  ret { ptr, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { ptr, i32 } @npk.neg.romx_b2_retp()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 139i32; }
 
+    // Nested-loop `decreases`-style mutually recursive `phi` copy cycle with bounded external inputs MUST pass,
+    // while a copy cycle fed by an unbounded `add` MUST still fail `2002`.
+    string:nested_dec_ok = "declare void @npk_trap(i32)\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  br label %outer\nouter:\n  %i = phi i64 [ 0, %entry ], [ %i1, %outer_latch ]\n  %prev0 = phi i32 [ undef, %entry ], [ %prev1, %outer_latch ]\n  %oc = icmp ult i64 %i, 4\n  br i1 %oc, label %inner_pre, label %done\ninner_pre:\n  br label %inner\ninner:\n  %j = phi i32 [ 0, %inner_pre ], [ %j1, %inner_latch ]\n  %prev1 = phi i32 [ %prev0, %inner_pre ], [ %rem, %inner_latch ]\n  %first = phi i1 [ true, %inner_pre ], [ false, %inner_latch ]\n  %ic = icmp slt i32 %j, 8\n  br i1 %ic, label %inner_body, label %outer_latch\ninner_body:\n  %rem = sub i32 8, %j\n  %lt = icmp slt i32 %rem, %prev1\n  %ok = select i1 %first, i1 true, i1 %lt\n  br i1 %ok, label %inner_latch, label %bad\nbad:\n  call void @npk_trap(i32 -4119)\n  unreachable\ninner_latch:\n  %j1 = add i32 %j, 1\n  br label %inner\nouter_latch:\n  %i1 = add i64 %i, 1\n  br label %outer\ndone:\n  store i8 1, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
+    if (!((raw compile_ll_to_sm83(nested_dec_ok, base_toml, "neg.npk", "neg.asm")).ok)) { exit 147i32; }
+
+    string:nested_unbounded_bad = "%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  br label %outer\nouter:\n  %a = phi i32 [ 0, %entry ], [ %b, %latch ]\n  br label %inner\ninner:\n  %b = phi i32 [ %a, %outer ], [ %c, %inner ]\n  %c = add i32 %b, 1\n  %k = icmp slt i32 %c, 10\n  br i1 %k, label %inner, label %latch\nlatch:\n  %t = trunc i32 %a to i8\n  store i8 %t, ptr %s\n  br label %outer\n}\n";
+    if (!(raw check_2002(nested_unbounded_bad, base_toml))) { exit 148i32; }
+
     exit 0i32;
 };
 

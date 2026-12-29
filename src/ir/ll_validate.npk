@@ -580,6 +580,126 @@ func:try_eval_induction_phi = ValRange(
     pass (raw rng_unknown());
 };
 
+// Evaluates a pure copy cycle of `Phi` / `Move` / `Select` instructions (e.g., nested-loop `decreases`
+// previous-measure registers promoted by `sroa` into mutually recursive `phi`s with `undef` entry edges).
+// Because no arithmetic occurs inside the closed copy set `visited`, every runtime value taken by any
+// register in `visited` must enter from an external operand outside `visited`.
+// Fails closed (`rng_unknown`) if any external operand has an unknown range, if no external operand exists,
+// or if the traversal bound is reached.
+func:try_eval_copy_cycle_phi = ValRange(
+    LlFn:f,
+    string:root_sym,
+    List<RegRangeEntry>->:env
+) never fails {
+    if (root_sym.len == 0i64) { pass (raw rng_unknown()); }
+    int64:total_ins = 0i64;
+    int64:bi = 0i64;
+    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
+        total_ins = total_ins + f.blocks[bi].instrs.count;
+        bi = bi + 1i64;
+    }
+    int64:max_nodes = total_ins + 2i64;
+
+    List<string>:visited = raw list_init::<string>(16i64);
+    drop list_push(@visited, string_concat(root_sym, ""));
+    int64:head = 0i64;
+    bool:has_ext = false;
+    ValRange:acc = raw rng_unknown();
+
+    while ((head < visited.count) && (head < max_nodes)) decreases (max_nodes - head) {
+        string:cur = string_concat(visited[head], "");
+        head = head + 1i64;
+
+        int64:def_bi = -1i64;
+        int64:def_ii = -1i64;
+        int64:sb = 0i64;
+        while ((sb < f.blocks.count) && (def_bi < 0i64)) decreases (f.blocks.count - sb) {
+            int64:si = 0i64;
+            while ((si < f.blocks[sb].instrs.count) && (def_bi < 0i64)) decreases (f.blocks[sb].instrs.count - si) {
+                if (string_equals(f.blocks[sb].instrs[si].dst, cur)) {
+                    def_bi = sb;
+                    def_ii = si;
+                }
+                si = si + 1i64;
+            }
+            sb = sb + 1i64;
+        }
+        if (def_bi < 0i64) { pass (raw rng_unknown()); }
+
+        LlOp:dop = f.blocks[def_bi].instrs[def_ii].op;
+        if ((dop != LlOp.Phi) && (dop != LlOp.Move) && (dop != LlOp.Select)) {
+            pass (raw rng_unknown());
+        }
+
+        List<LlOperand>:ops = raw list_init::<LlOperand>(4i64);
+        if (dop == LlOp.Phi) {
+            int64:pi = 0i64;
+            while (pi < f.blocks[def_bi].instrs[def_ii].phi_in.count) decreases (f.blocks[def_bi].instrs[def_ii].phi_in.count - pi) {
+                drop list_push(@ops, raw copy_operand(f.blocks[def_bi].instrs[def_ii].phi_in[pi].val));
+                pi = pi + 1i64;
+            }
+        } else {
+            if (dop == LlOp.Move) {
+                drop list_push(@ops, raw copy_operand(f.blocks[def_bi].instrs[def_ii].a));
+            } else {
+                drop list_push(@ops, raw copy_operand(f.blocks[def_bi].instrs[def_ii].b));
+                drop list_push(@ops, raw copy_operand(f.blocks[def_bi].instrs[def_ii].c));
+            }
+        }
+
+        int64:oi = 0i64;
+        while (oi < ops.count) decreases (ops.count - oi) {
+            if ((ops[oi].bit_width < 0i32) || ops[oi].out_of_i16_range) {
+                pass (raw rng_unknown());
+            }
+            bool:is_internal = false;
+            if (ops[oi].kind == OpKind.Reg) {
+                if (raw list_contains_str(visited, ops[oi].sym)) {
+                    is_internal = true;
+                } else {
+                    ValRange:known_r = raw lookup_reg_range(env, ops[oi].sym);
+                    if (!known_r.known) {
+                        int64:nb = 0i64;
+                        bool:is_copy_def = false;
+                        while ((nb < f.blocks.count) && (!is_copy_def)) decreases (f.blocks.count - nb) {
+                            int64:ni = 0i64;
+                            while ((ni < f.blocks[nb].instrs.count) && (!is_copy_def)) decreases (f.blocks[nb].instrs.count - ni) {
+                                if (string_equals(f.blocks[nb].instrs[ni].dst, ops[oi].sym)) {
+                                    LlOp:nop = f.blocks[nb].instrs[ni].op;
+                                    if ((nop == LlOp.Phi) || (nop == LlOp.Move) || (nop == LlOp.Select)) {
+                                        is_copy_def = true;
+                                    }
+                                }
+                                ni = ni + 1i64;
+                            }
+                            nb = nb + 1i64;
+                        }
+                        if (is_copy_def) {
+                            if (visited.count >= max_nodes) { pass (raw rng_unknown()); }
+                            discard(raw push_unique_str(@visited, ops[oi].sym));
+                            is_internal = true;
+                        }
+                    }
+                }
+            }
+            if (!is_internal) {
+                ValRange:er = raw eval_operand_range(ops[oi], env);
+                if (!er.known) { pass (raw rng_unknown()); }
+                if (!has_ext) {
+                    acc = er;
+                    has_ext = true;
+                } else {
+                    acc = raw rng_join(acc, er);
+                    if (!acc.known) { pass (raw rng_unknown()); }
+                }
+            }
+            oi = oi + 1i64;
+        }
+    }
+    if ((head < visited.count) || (!has_ext)) { pass (raw rng_unknown()); }
+    pass acc;
+};
+
 func:eval_instr_status_zero = bool(
     LlModule:m,
     LlInstr:ins,
@@ -764,7 +884,8 @@ func:eval_instr_range = ValRange(
             }
             pi = pi + 1i64;
         }
-        pass acc;
+        if (acc.known) { pass acc; }
+        pass (raw try_eval_copy_cycle_phi(f, ins.dst, env));
     }
     if (op == LlOp.Call) {
         string:cal = string_concat(ins.callee, "");
