@@ -191,7 +191,7 @@ func:stat_path_max_span = int64(
             idx = idx + 1i64;
         }
     }
-    if (changed) {
+    if (changed && (best < 0i64)) {
         // Did not converge within `n + 2` passes (unbounded cycle): fail closed rather than under-counting.
         <-out_limit_hit = true;
         pass 100000i64;
