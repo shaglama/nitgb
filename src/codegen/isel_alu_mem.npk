@@ -222,7 +222,7 @@ pub func:isel_alu_or_mem = bool(
         } else { if (ins.op == LlOp.Sub) {
             // Unbroken 16-bit `HL - DE` borrow chain!
             drop mir_emit_insn(out, "ld a, l", 1i32, 4i32, CLOB_A, ln, cl);
-            drop mir_emit_insn(out, "sub e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
+            drop mir_emit_insn(out, "add a, e", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
             drop mir_emit_insn(out, "ld l, a", 1i32, 4i32, CLOB_L, ln, cl);
             drop mir_emit_insn(out, "ld a, h", 1i32, 4i32, CLOB_A, ln, cl);
             drop mir_emit_insn(out, "sbc a, d", 1i32, 4i32, CLOB_A | CLOB_F, ln, cl);
