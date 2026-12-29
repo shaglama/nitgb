@@ -84,9 +84,9 @@ func:run_contract_selftests = int32() never fails {
         68i32,
         false
     );
-    if ((!good_tim.regs_safe) || (!good_tim.wcet_safe)) { pass 7i32; }
+    if ((!good_tim.regs_safe) || (!good_tim.wcet_safe) || (good_tim.total_tcycles != 88i32)) { pass 7i32; }
 
-    // 7. VBlank WCET Budget Check (648 DMA + 1800 streaming = 2448 <= 4560 PASS; 4200 + 648 = 4848 FAIL)
+    // 7. VBlank WCET Budget Check (648 DMA + 1800 streaming + 20 IRQ = 2468 <= 4560 PASS; 4200 + 648 + 20 = 4868 FAIL)
     IsrVerification:good_vbl = raw verify_isr_contract(
         RootKind.VBlankRoot,
         (PAIR_AF | PAIR_BC | PAIR_DE | PAIR_HL),
@@ -101,7 +101,7 @@ func:run_contract_selftests = int32() never fails {
         4200i32,
         true
     );
-    if ((!good_vbl.wcet_safe) || over_vbl.wcet_safe) { pass 8i32; }
+    if ((!good_vbl.wcet_safe) || (good_vbl.total_tcycles != 2468i32) || over_vbl.wcet_safe) { pass 8i32; }
 
     // 8. Branch relaxation `jr` range check ([-128, +127] from src + 2)
     if (!(raw can_use_jr(100i32, 229i32))) { pass 9i32; }  // disp = +127 -> jr ok

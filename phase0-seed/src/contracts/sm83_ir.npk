@@ -56,7 +56,13 @@ pub func:verify_isr_contract = IsrVerification(
     if (triggers_oam_dma) {
         dma_cost = 648i32;
     }
-    int32:raw_total = body_tcycles + dma_cost;
+    // DMG interrupt dispatch is 20 T-cycles. STAT's 80 T budget is the post-Mode-0 window,
+    // and the HBlank wait loop absorbs dispatch before that window starts.
+    int32:irq_cost = 20i32;
+    if ((root == RootKind.StatRoot) || (root == RootKind.MainRoot)) {
+        irq_cost = 0i32;
+    }
+    int32:raw_total = body_tcycles + dma_cost + irq_cost;
     int32:clamped_total = raw_total;
     if (clamped_total > 100000i32) {
         clamped_total = 100000i32;

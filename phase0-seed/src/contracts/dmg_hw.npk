@@ -84,6 +84,7 @@ pub func:sim_new = DmgSimState() never fails {
     };
 };
 
+// Compile-time 20-column visible DMG LCD fit check (prevents off-screen UI text clipping)
 pub comptime func:ui_fits_20 = bool(int32:col, int32:text_len) never fails {
     if (col < 0i32) { pass false; }
     if (text_len < 0i32) { pass false; }
@@ -92,6 +93,9 @@ pub comptime func:ui_fits_20 = bool(int32:col, int32:text_len) never fails {
     pass true;
 };
 
+// Pure-Nitpick `comptime` 2bpp DMG row encoders:
+// Input `row_q`: 8 packed 2-bit pixels (MSB pixel 0 in bits 15..14 .. LSB pixel 7 in bits 1..0).
+// Output: low bitplane byte (`row_lo_i64`) and high bitplane byte (`row_hi_i64`) in 0..255.
 pub comptime func:row_lo_i64 = int64(int64:row_q) never fails {
     int64:out = 0i64;
     int64:px = 0i64;
@@ -120,6 +124,7 @@ pub comptime func:row_hi_i64 = int64(int64:row_q) never fails {
     pass out;
 };
 
+// Mint VBlankToken exclusively inside SDK VBlank frame scope
 pub func:begin_vblank_scope = VBlankToken() never fails {
     pass VBlankToken{ tcycles_left: DMG_VBLANK_TCYCLES, dma_flushed: false };
 };
@@ -128,6 +133,7 @@ pub func:vblank_tcycles_remaining = int32(VBlankToken->:vbl) never fails {
     pass vbl.tcycles_left;
 };
 
+// Requires VBlankToken-> (calling from main gameplay loop without token is NITPICK-TYPE-007)
 pub func:oam_dma_flush = bool(VBlankToken->:vbl, DmgSimState->:sim) never fails {
     if (vbl.dma_flushed) {
         pass true;
@@ -161,6 +167,7 @@ pub func:ppu_write_hud_span = bool(
     pass true;
 };
 
+// Safe CH3 Wave RAM loader: guarantees rNR30 = 0 before touching $FF30-$FF3F, then restores DAC
 pub func:apu_load_wave_safe = NIL(DmgSimState->:sim, fixed uint8[16]:samples) never fails {
     (<-sim).nr30 = 0u8;
     Ch3WaveLock:lock = Ch3WaveLock{ dac_disabled: true };
@@ -173,6 +180,7 @@ pub func:apu_load_wave_safe = NIL(DmgSimState->:sim, fixed uint8[16]:samples) ne
     pass NIL;
 };
 
+// Silences all 4 APU channels including CH3 Wave DAC (prevents hanging bass notes on Game Over / Diag)
 pub func:audio_silence_all = NIL(DmgSimState->:sim) never fails {
     (<-sim).nr30 = 0u8;
     (<-sim).nr32 = 0u8;
@@ -182,6 +190,7 @@ pub func:audio_silence_all = NIL(DmgSimState->:sim) never fails {
     pass NIL;
 };
 
+// Restores canonical DMG sprite palettes ($E0 / $C0) so diagnostic screens never leave sprites washed out
 pub func:ppu_restore_sprite_palettes = NIL(DmgSimState->:sim) never fails {
     (<-sim).obp0 = DMG_DEFAULT_OBP0;
     (<-sim).obp1 = DMG_DEFAULT_OBP1;
