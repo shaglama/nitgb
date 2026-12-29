@@ -61,7 +61,14 @@ RGBLINK="${RGBLINK:-${NITGB_RGBLINK:-$(command -v rgblink || true)}}"
 RGBFIX="${RGBFIX:-${NITGB_RGBFIX:-$(command -v rgbfix || true)}}"
 
 IKOS_ANALYZER="${IKOS_ANALYZER:-${IKOS:-${NITGB_IKOS:-$(command -v ikos-analyzer || true)}}}"
-if [[ -n "$IKOS_ANALYZER" && -x "$IKOS_ANALYZER" ]]; then
+# An analyzer that doesn't start (a missing shared library, say) counts as none.
+NIKOS_MISSING=""
+if [[ -z "$IKOS_ANALYZER" || ! -x "$IKOS_ANALYZER" ]]; then
+    NIKOS_MISSING="ikos-analyzer not found on PATH (or IKOS_ANALYZER)"
+elif ! "$IKOS_ANALYZER" --version >/dev/null 2>&1; then
+    NIKOS_MISSING="$IKOS_ANALYZER doesn't start"
+fi
+if [[ -z "$NIKOS_MISSING" ]]; then
     IKOS_REPORT="${IKOS_REPORT:-${NITGB_IKOS_REPORT:-$(dirname "$IKOS_ANALYZER")/ikos-report}}"
     if [[ ! -x "$IKOS_REPORT" ]]; then
         IKOS_REPORT="$(command -v ikos-report || true)"
@@ -72,7 +79,7 @@ fi
 
 export NPKC NPKRT_O OPT LLC LLD NITSM83 RGBASM RGBLINK RGBFIX IKOS_ANALYZER IKOS_REPORT
 
-WORK_TMP="$(mktemp -d /tmp/nitgb_ci_XXXXXX)"
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/nitgb_ci_XXXXXX")"
 trap 'rm -rf "$WORK_TMP" "$REPO_ROOT/phase0-seed/build"' EXIT
 
 assert_err_contains() {
@@ -284,7 +291,27 @@ for ex in "${CARTS[@]}"; do
         --emit-asm "$WORK_TMP/rep_$ex/game.asm" \
         --report-dir "$WORK_TMP/rep_$ex"
     python3 -Werror -B tests/oracles/oracle_source_map.py "$WORK_TMP/rep_$ex/source_map.json"
+    "$WORK_TMP/nitgb" verify-asm "$WORK_TMP/rep_$ex/game.asm"
 done
+
+# `nitgb verify-asm` must refuse a listing that has lost a part every cartridge needs (NITGB-VERIFY-004) or its zero-logo (005).
+expect_asm_refused() {
+    local desc="$1" needle="$2" script="$3"
+    sed "$script" "$WORK_TMP/rep_01_hello_dmg/game.asm" > "$WORK_TMP/bad.asm"
+    if cmp -s "$WORK_TMP/bad.asm" "$WORK_TMP/rep_01_hello_dmg/game.asm"; then
+        echo "error: verify-asm check '$desc': the listing has nothing to take out" >&2
+        exit 1
+    fi
+    if "$WORK_TMP/nitgb" verify-asm "$WORK_TMP/bad.asm" 2>"$WORK_TMP/bad.err"; then
+        echo "error: nitgb verify-asm accepted a listing with $desc" >&2
+        exit 1
+    fi
+    assert_err_contains "$WORK_TMP/bad.err" "$needle" "nitgb verify-asm on a listing with $desc"
+}
+expect_asm_refused "no Vec_Rst8" 'NITGB-VERIFY-004: Missing required fixed ROM0 section: SECTION "Vec_Rst8"' '/^SECTION "Vec_Rst8"/d'
+expect_asm_refused "the DMA ASSERT commented out" "NITGB-VERIFY-004: HRAM OAM DMA stub isn't guarded" 's/^ *ASSERT (h_oam_dma_end/; &/'
+expect_asm_refused "a stray fixed section" "NITGB-VERIFY-004: Unauthorized fixed-address ROM0 section" '$a SECTION "Stray", ROM0[$0068]'
+expect_asm_refused "no zero-logo" "NITGB-VERIFY-005: Cart_Header is missing" '/^ *ds 48, \$00/d'
 
 echo "[5/7] Verifying -O0 == opt -O2 byte-identical codegen determinism across all 6 Trophy Cartridges..."
 for ex in "${CARTS[@]}"; do
@@ -302,7 +329,7 @@ echo "      -O0 and opt -O2 produced byte-identical SM83 assembly across all 6 c
 
 NIKOS_RAN=0
 echo "[6/7] Running NIKOS (ikos-analyzer + ikos-report) single-call hook harness check on flagship cartridge IR..."
-if [[ -n "$IKOS_ANALYZER" && -x "$IKOS_ANALYZER" ]]; then
+if [[ -z "$NIKOS_MISSING" ]]; then
     mkdir -p "$WORK_TMP/rep_nikos"
     "$WORK_TMP/nitgb" check examples/06_carbon_core_npk/nitgb.toml \
         --emit-asm "$WORK_TMP/rep_nikos/game.asm" \
@@ -311,9 +338,9 @@ if [[ -n "$IKOS_ANALYZER" && -x "$IKOS_ANALYZER" ]]; then
     NIKOS_RAN=1
     echo "      NIKOS single-call hook harness (one call of each hook from zeroed state, constant-stubbed hardware reads): 0 unsafe checks, 0 warnings."
 else
-    echo "      SKIPPED: ikos-analyzer not found on PATH (or IKOS_ANALYZER)."
+    echo "      SKIPPED: $NIKOS_MISSING."
     if [[ "${NITGB_ALLOW_NO_NIKOS:-0}" != "1" ]]; then
-        echo "error: Gate [6/7] requires ikos-analyzer (set NITGB_ALLOW_NO_NIKOS=1 to allow skipping on hosts without NIKOS)" >&2
+        echo "error: Gate [6/7] requires a working ikos-analyzer (set NITGB_ALLOW_NO_NIKOS=1 to allow skipping on hosts without NIKOS)" >&2
         exit 1
     fi
 fi
