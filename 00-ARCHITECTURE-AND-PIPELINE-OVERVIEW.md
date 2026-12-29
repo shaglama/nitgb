@@ -77,7 +77,7 @@ Following Nitpick Decision `D-206`, `nitgb` separates pure compilation/verificat
   - `nitgb check [<dir|nitgb.toml>] [--emit-asm <out.asm>] [--report-dir <dir>] [--nikos]`:
     Runs Stages 1–5 (`npkc`, `opt`, SM83 lowering, `nitgb-verify`, and optional `NIKOS` single-call hook harness check) without invoking an assembler or writing a `.gb` ROM.
   - `nitgb verify-asm <file.asm>`:
-    Runs `nitgb`'s standalone 9-rule `nitsm83`/RGBDS reserved-word prefix, single-dot label, and numeric-`db` syntax auditor on an arbitrary `.asm` file. `SourceMapV1` remaps assembler `FILE:LINE:COLUMN` diagnostics to the originating `.npk` file; line/column stay `1:1` unless the LLVM IR carries `!dbg` metadata.
+    Runs `nitgb`'s standalone 9-rule `nitsm83`/RGBDS reserved-word prefix, single-dot label, and numeric-`db` syntax auditor on a cartridge's `.asm` listing (as `--emit-asm` writes it), and the checks of `NITGB-VERIFY-004` and `005` that need only its text: each fixed `ROM0` section, the boot clears, the DMA `ASSERT`, pinned HRAM frames and the zero-logo. A file that isn't a whole cartridge is refused. `SourceMapV1` remaps assembler `FILE:LINE:COLUMN` diagnostics to the originating `.npk` file; line/column stay `1:1` unless the LLVM IR carries `!dbg` metadata.
   - `nitgb --help` / `nitgb --version`.
   - *(Planned future subcommand: `nitgb sim` turnkey CLI wrapper around `sdk/sim.npk`; in v1.0, `sdk/sim.npk` is exercised directly as a Nitpick library by `tests/unit/test_sdk_tokens.npk`.)*
 
