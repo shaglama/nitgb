@@ -55,8 +55,10 @@ pub func:parse_nitsm83_diag_line = ParsedAsmDiag(string:line_text) never fails {
     fixed uint8[]:b = string_bytes(line_text);
     int64:n = b.len;
     if ((n == 0i64) || (b[0i64] == 32u8)) {
+        // Continuation lines in a diagnostic block always start with a leading space
         pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
     }
+    // Find first ':' after filename
     int64:c1 = -1i64;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
@@ -68,6 +70,7 @@ pub func:parse_nitsm83_diag_line = ParsedAsmDiag(string:line_text) never fails {
     if ((c1 <= 0i64) || ((c1 + 4i64) >= n)) {
         pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
     }
+    // Parse decimal LINE
     int32:ln = 0i32;
     int64:p = c1 + 1i64;
     int32:ln_digits = 0i32;
@@ -79,6 +82,7 @@ pub func:parse_nitsm83_diag_line = ParsedAsmDiag(string:line_text) never fails {
     if ((ln_digits == 0i32) || (p >= n) || (b[p] != 58u8)) {
         pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
     }
+    // Parse decimal COLUMN
     p = p + 1i64;
     int32:cl = 0i32;
     int32:cl_digits = 0i32;
@@ -90,6 +94,7 @@ pub func:parse_nitsm83_diag_line = ParsedAsmDiag(string:line_text) never fails {
     if ((cl_digits == 0i32) || ((p + 2i64) >= n) || (b[p] != 58u8) || (b[p + 1i64] != 32u8)) {
         pass ParsedAsmDiag{ matched: false, asm_line: 0i32, asm_col: 0i32, is_error: false };
     }
+    // Check `error:` vs `warning:` at `p + 2`
     bool:err_flag = ((p + 7i64) < n) && (b[p + 2i64] == 101u8) && (b[p + 3i64] == 114u8);
     pass ParsedAsmDiag{ matched: true, asm_line: ln, asm_col: cl, is_error: err_flag };
 };
