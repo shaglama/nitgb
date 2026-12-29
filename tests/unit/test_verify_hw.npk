@@ -480,6 +480,22 @@ func:main = int32(cstring[]:_~argv) {
         exit 62i32;
     }
 
+    // N2 fail-closed twin: a self-loop so short that n + 2 passes stay under 80 T. Only the fail-closed limit
+    // refuses it; a walker that returned its unconverged span would pass it.
+    List<Sm83Item>:tiny_stat = raw list_init::<Sm83Item>(4i64);
+    drop mir_emit_label(@tiny_stat, "f_stat_tiny", true, 1i32, 1i32);
+    drop mir_emit_jr(@tiny_stat, Sm83Cond.NZ, "f_stat_tiny", 1i32, 1i32);
+    drop mir_emit_ret(@tiny_stat, true, 1i32, 1i32);
+    List<Sm83Fn>:tiny_list = raw list_init::<Sm83Fn>(2i64);
+    drop list_push(@tiny_list, Sm83Fn{
+        llvm_name: "@stat_tiny", asm_fn_sym: "f_stat_tiny", section_name: "ROM0_Isr_Stat", section_kind: "ROM0",
+        bank: 0i32, root: RootKind.StatRoot, is_isr_wrapper: true, vector_hex: "$0048", npk_file: "s.npk", items: move(tiny_stat)
+    });
+    WcetVerifyResult:w_tiny = raw verify_all_wcet(empty_fns, tiny_list, true);
+    if (w_tiny.all_passed || (w_tiny.diags.count == 0i64) || (w_tiny.diags[0i64].code != 1003i32)) {
+        exit 100i32;
+    }
+
     // Cross-bank `jp f_*` must fail pre-link NITGB-VERIFY-006, same as `call`.
     List<Sm83Item>:jp_items = raw list_init::<Sm83Item>(4i64);
     drop mir_emit_jr(@jp_items, Sm83Cond.Always, "f_sector2_fn", 10i32, 3i32);
