@@ -156,6 +156,32 @@ pub func:mir_emit_call = NIL(
     pass NIL;
 };
 
+// Shared `ROM0` routine that every failed check jumps to and that never returns (`crt0_trampoline.npk`)
+pub func:trap_routine_sym = string() never fails {
+    pass "f_nitgb_trap";
+};
+
+// The error code that a failed check leaves in `h_trap_code`. The compiler's own checks call `@npk_trap(i32 -4097)` to
+// `@npk_trap(i32 -4350)`, which give 1 to 254. Anything else gives 255, and 0 is never used.
+pub func:trap_code_byte = int32(int32:trap_arg) never fails {
+    int32:c = 0i32 - trap_arg - 4096i32;
+    if ((c >= 1i32) && (c <= 254i32)) { pass c; }
+    pass 255i32;
+};
+
+// Emits a failed check's 5 bytes: load its error code, jump to the trap routine. Always an absolute `jp`, since the
+// routine is in another section.
+pub func:mir_emit_trap = NIL(List<Sm83Item>->:out, int32:trap_arg, int32:ln, int32:cl) never fails {
+    string:code_txt = string_concat("ld a, ", raw hex_u8(raw trap_code_byte(trap_arg)));
+    drop mir_emit_insn(out, code_txt, 2i32, 8i32, CLOB_A, ln, cl);
+    Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, string_concat("jp ", raw trap_routine_sym()), 3i32, 16i32, 0u8, ln, cl);
+    it.is_branch = true;
+    it.cond = Sm83Cond.Always;
+    it.target_label = raw trap_routine_sym();
+    drop list_push(out, move(it));
+    pass NIL;
+};
+
 pub func:mir_emit_push = NIL(List<Sm83Item>->:out, string:pair_nm, uint8:pmask, int32:ln, int32:cl) never fails {
     Sm83Item:it = raw mir_base_item(Sm83ItemKind.Insn, string_concat("push ", pair_nm), 1i32, 16i32, 0u8, ln, cl);
     it.push_pair_mask = pmask;

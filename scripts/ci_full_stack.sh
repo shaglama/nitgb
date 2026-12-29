@@ -318,11 +318,12 @@ else
     fi
 fi
 
-echo "[7/7] Running all 3 differential & headless PyBoy DMG emulation oracles..."
+echo "[7/7] Running all 4 differential & headless DMG emulation oracles..."
 export NITGB_RUNGS_DIR="$WORK_TMP/rungs"
 python3 -Werror -W "ignore:Using SDL2 binaries:UserWarning" -B tests/oracles/oracle_isel_exhaustive.py
 python3 -Werror -W "ignore:Using SDL2 binaries:UserWarning" -B tests/oracles/oracle_dual_assembler.py
 python3 -Werror -W "ignore:Using SDL2 binaries:UserWarning" -B tests/oracles/oracle_preemption_fuzz.py
+python3 -Werror -W "ignore:Using SDL2 binaries:UserWarning" -B tests/oracles/oracle_overflow_trap.py
 
 if [[ -n "${NITGB_SAVE_ROMS_ZIP:-}" ]]; then
     NITGB_SAVE_ROMS_ZIP="$NITGB_SAVE_ROMS_ZIP" WORK_TMP="$WORK_TMP" python3 - << 'PY'
