@@ -75,11 +75,13 @@ Pixels in an 8-pixel row are packed as a base-4 16-bit integer via `comptime fun
 
 ```npk
 pub comptime func:pack_px8 = int64(
-    int64:p0, int64:p1, int64:p2, int64:p3,
-    int64:p4, int64:p5, int64:p6, int64:p7
-) never fails {
-    pass ((p0 << 14i64) | (p1 << 12i64) | (p2 << 10i64) | (p3 << 8i64) |
-          (p4 <<  6i64) | (p5 <<  4i64) | (p6 <<  2i64) | p7);
+    int64:p7, int64:p6, int64:p5, int64:p4,
+    int64:p3, int64:p2, int64:p1, int64:p0
+) {
+    pass (((p7 & 3i64) << 14i64) | ((p6 & 3i64) << 12i64) |
+          ((p5 & 3i64) << 10i64) | ((p4 & 3i64) << 8i64)  |
+          ((p3 & 3i64) << 6i64)  | ((p2 & 3i64) << 4i64)  |
+          ((p1 & 3i64) << 2i64)  | (p0 & 3i64));
 };
 ```
 `sdk/font8x8.npk` ships a redrawn 64-glyph (`0x20` `' '` .. `0x5F` `'_'`, `512` bytes) single-stroke 7x7 geometric uppercase ASCII font (including full 7x7 diagonal `%`, `/`, and `\`) on columns `bits 7..1` and `rows 0..6`, with `bit 0 == 0` and `row 7 == 0` enforced across all 64 glyphs by `tests/unit/test_sdk_tokens.npk`.

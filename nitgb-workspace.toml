@@ -12,7 +12,7 @@ npkc_flags = ["--extra-picky=no-wildx"]
 
 [toolchain]
 npkc_min_version = "0.90.0"
-nitpick_verified_commit = "3f8b455"
+nitpick_verified_commit = "2ab8d2c4"
 llvm_version = "20.1.8"
 sm83_opt_pipeline = "function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),dce"
 nikos_opt_pipeline = "function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,lower-switch),dce"

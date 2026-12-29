@@ -406,12 +406,36 @@ func:append_sm83_fn_asm = NIL(
     pass NIL;
 };
 
+func:asm_ident_char = bool(uint8:c) never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass true; }
+    if ((c >= 65u8) && (c <= 90u8)) { pass true; }
+    if ((c >= 97u8) && (c <= 122u8)) { pass true; }
+    if ((c == 95u8) || (c == 46u8)) { pass true; }
+    pass false;
+};
+
+func:asm_text_has_sym = bool(string:text, string:sym) never fails {
+    if (sym.len == 0i64) { pass false; }
+    fixed uint8[]:tb = string_bytes(text);
+    int64:from = 0i64;
+    while (from <= tb.len) decreases (tb.len + 1i64 - from) {
+        int64:hit = raw find_sub_from(text, sym, from);
+        if (hit < 0i64) { pass false; }
+        bool:left_ok = (hit == 0i64) || (!(raw asm_ident_char(tb[hit - 1i64])));
+        int64:after = hit + sym.len;
+        bool:right_ok = (after >= tb.len) || (!(raw asm_ident_char(tb[after])));
+        if (left_ok && right_ok) { pass true; }
+        from = hit + 1i64;
+    }
+    pass false;
+};
+
 func:global_is_referenced = bool(List<Sm83Fn>:fns, string:asm_gsym) never fails {
     int64:fi = 0i64;
     while (fi < fns.count) decreases (fns.count - fi) {
         int64:ii = 0i64;
         while (ii < fns[fi].items.count) decreases (fns[fi].items.count - ii) {
-            if ((raw find_sub_from(fns[fi].items[ii].text, asm_gsym, 0i64)) >= 0i64) {
+            if (raw asm_text_has_sym(fns[fi].items[ii].text, asm_gsym)) {
                 pass true;
             }
             ii = ii + 1i64;
@@ -419,6 +443,38 @@ func:global_is_referenced = bool(List<Sm83Fn>:fns, string:asm_gsym) never fails 
         fi = fi + 1i64;
     }
     pass false;
+};
+
+func:npk_file_for_fn = string(string:llvm_name, string:origin_npk) never fails {
+    string:nm = string_concat(llvm_name, "");
+    if (raw str_starts(nm, "@\"")) {
+        nm = raw slice_safe(nm, 2i64, nm.len);
+        if (raw str_ends(nm, "\"")) { nm = raw slice_safe(nm, 0i64, nm.len - 1i64); }
+    } else {
+        if (raw str_starts(nm, "@")) { nm = raw slice_safe(nm, 1i64, nm.len); }
+    }
+    if (!(raw str_starts(nm, "npk."))) { pass string_concat(origin_npk, ""); }
+    string:rest = raw slice_safe(nm, 4i64, nm.len);
+    int64:dot = raw find_byte_from(rest, 46u8, 0i64);
+    if (dot <= 0i64) { pass string_concat(origin_npk, ""); }
+    string:mod_nm = raw slice_safe(rest, 0i64, dot);
+    if (string_equals(mod_nm, "main")) { pass string_concat(origin_npk, ""); }
+    if (string_equals(mod_nm, "hw") || string_equals(mod_nm, "ppu") || string_equals(mod_nm, "oam") ||
+        string_equals(mod_nm, "apu") || string_equals(mod_nm, "joypad") || string_equals(mod_nm, "timer") ||
+        string_equals(mod_nm, "bcd") || string_equals(mod_nm, "gfx") || string_equals(mod_nm, "font8x8") ||
+        string_equals(mod_nm, "cart") || string_equals(mod_nm, "lib") || string_equals(mod_nm, "sim")) {
+        pass string_concat("sdk/", string_concat(mod_nm, ".npk"));
+    }
+    string:origin = string_concat(origin_npk, "");
+    int64:slash = -1i64;
+    fixed uint8[]:ob = string_bytes(origin);
+    int64:oi = 0i64;
+    while (oi < ob.len) decreases (ob.len - oi) {
+        if (ob[oi] == 47u8) { slash = oi; }
+        oi = oi + 1i64;
+    }
+    if (slash < 0i64) { pass string_concat(mod_nm, ".npk"); }
+    pass string_concat(raw slice_safe(origin, 0i64, slash + 1i64), string_concat(mod_nm, ".npk"));
 };
 
 pub func:emit_sm83_program = EmittedProgram(
@@ -445,7 +501,7 @@ pub func:emit_sm83_program = EmittedProgram(
                 m.globals,
                 abi_sigs,
                 bp,
-                m.source_file,
+                raw npk_file_for_fn(m.fns[fi].llvm_name, m.source_file),
                 @emit_diags
             ));
         }

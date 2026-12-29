@@ -524,7 +524,7 @@ func:parse_val_for_type_depth = LlOperand(
         bool:wbad = false;
         if (!(raw split_typed_value(wf[0i64], @wft, @wfv, @wbad))) { pass (raw op_bad_imm(bits)); }
         if (!string_equals(raw ll_norm_struct_name(wft), raw ll_norm_struct_name(elem_ty))) {
-            // Allow built-in token fallback width difference (`HBlankToken` `{ i32 80 }` when typedef was omitted)
+            // Allow built-in token fallback width difference (`VBlankToken` `{ i32 80 }` when typedef was omitted)
             if (!(string_equals(elem_ty, "i16") && string_equals(wft, "i32"))) {
                 pass (raw op_bad_imm(bits));
             }
@@ -1313,7 +1313,16 @@ func:parse_single_instr = LlInstr(
         List<string>:aparts = raw ll_split_top_commas(raw slice_safe(rhs, 7i64, rhs.len));
         string:aty = raw trim_ascii(aparts[0i64]);
         int32:asz = raw ll_type_byte_size(aty, structs);
-        if ((asz <= 0i32) || (asz > 8192i32) || (raw ll_type_contains_ptr(aty, structs))) {
+        bool:alloca_count_bad = false;
+        int64:api = 1i64;
+        while (api < aparts.count) decreases (aparts.count - api) {
+            string:apart = raw trim_ascii(aparts[api]);
+            if ((apart.len > 0i64) && (!(raw str_starts(apart, "align ")))) {
+                alloca_count_bad = true;
+            }
+            api = api + 1i64;
+        }
+        if (alloca_count_bad || (asz <= 0i32) || (asz > 8192i32) || (raw ll_type_contains_ptr(aty, structs))) {
             ins = raw make_base_instr(LlOp.Unsupported, dst, -1i32, line);
             ins.callee = "ALLOCA_UNSUPPORTED_OR_PTR_TYPE";
         } else {

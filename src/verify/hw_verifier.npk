@@ -107,7 +107,7 @@ pub func:run_hw_verifier = HwVerifyReport(
         ));
     }
 
-    IsrClobberResult:ic = raw verify_all_isrs_clobber(ep.isr_wrappers);
+    IsrClobberResult:ic = raw verify_all_isrs_clobber(ep.isr_wrappers, ep.sm83_fns);
     drop append_diags(@all_diags, ic.diags);
 
     WcetVerifyResult:wc = raw verify_all_wcet(ep.sm83_fns, ep.isr_wrappers, cm.strict_wcet);

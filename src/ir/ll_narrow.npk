@@ -1,4 +1,4 @@
-// ll_narrow.npk — Status-Zero Tuple Stripper, Trap-Guard Elider & `i64->i16` Address Narrower (Track C, WP-15)
+// ll_narrow.npk — Status-Zero Tuple Stripper, Trap-Block Preserver & `i64->i16` Address Narrower (Track C, WP-15)
 // Part of nitgb (Pure-Nitpick DMG Game Boy SDK & nitsm83 Lowerer)
 
 mod:ll_narrow;
@@ -21,15 +21,6 @@ pub func:block_is_trap_only = bool(LlBlock:bb) never fails {
     pass false;
 };
 
-func:list_has_str = bool(List<string>:xs, string:target) never fails {
-    int64:i = 0i64;
-    while (i < xs.count) decreases (xs.count - i) {
-        if (string_equals(xs[i], target)) { pass true; }
-        i = i + 1i64;
-    }
-    pass false;
-};
-
 func:narrow_bits = int32(int32:b) never fails {
     if (b > 16i32) { pass 16i32; }
     pass b;
@@ -45,7 +36,7 @@ func:copy_narrow_op = LlOperand(LlOperand:src) never fails {
     };
 };
 
-func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
+func:narrow_instr = LlInstr(LlInstr:src) never fails {
     LlOp:op = src.op;
     LlOperand:na = raw copy_narrow_op(src.a);
     LlOperand:nb = raw copy_narrow_op(src.b);
@@ -108,27 +99,6 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
                     op = LlOp.RetVoid;
                     na = raw op_none();
                     nbits = 0i32;
-                } else {
-                    if (op == LlOp.CondBr) {
-                        bool:t_trap = raw list_has_str(trap_bbs, ncal);
-                        bool:f_trap = raw list_has_str(trap_bbs, nfbb);
-                        if (t_trap && (!f_trap)) {
-                            op = LlOp.Br;
-                            ncal = string_concat(nfbb, "");
-                            nfbb = "";
-                        } else {
-                            if (f_trap && (!t_trap)) {
-                                op = LlOp.Br;
-                                nfbb = "";
-                            }
-                        }
-                    } else {
-                        if (op == LlOp.Switch) {
-                            if ((raw list_has_str(trap_bbs, nfbb)) && (src.sw_arms.count > 0i64)) {
-                                nfbb = string_concat(src.sw_arms[0i64].target_bb, "");
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -150,12 +120,10 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
     List<PhiIncoming>:nphi = raw list_init::<PhiIncoming>(src.phi_in.count + 1i64);
     int64:pi = 0i64;
     while (pi < src.phi_in.count) decreases (src.phi_in.count - pi) {
-        if (!(raw list_has_str(trap_bbs, src.phi_in[pi].pred_bb))) {
-            drop list_push(@nphi, PhiIncoming{
-                val: raw copy_narrow_op(src.phi_in[pi].val),
-                pred_bb: string_concat(src.phi_in[pi].pred_bb, "")
-            });
-        }
+        drop list_push(@nphi, PhiIncoming{
+            val: raw copy_narrow_op(src.phi_in[pi].val),
+            pred_bb: string_concat(src.phi_in[pi].pred_bb, "")
+        });
         pi = pi + 1i64;
     }
 
@@ -193,30 +161,19 @@ func:narrow_instr = LlInstr(LlInstr:src, List<string>:trap_bbs) never fails {
 };
 
 func:narrow_fn = LlFn(LlFn:f) never fails {
-    List<string>:trap_bbs = raw list_init::<string>(8i64);
+    List<LlBlock>:nbbs = raw list_init::<LlBlock>(f.blocks.count + 1i64);
     int64:bi = 0i64;
     while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (raw block_is_trap_only(f.blocks[bi])) {
-            drop list_push(@trap_bbs, string_concat(f.blocks[bi].label, ""));
+        List<LlInstr>:nins = raw list_init::<LlInstr>(f.blocks[bi].instrs.count + 1i64);
+        int64:ii = 0i64;
+        while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
+            drop list_push(@nins, raw narrow_instr(f.blocks[bi].instrs[ii]));
+            ii = ii + 1i64;
         }
-        bi = bi + 1i64;
-    }
-
-    List<LlBlock>:nbbs = raw list_init::<LlBlock>(f.blocks.count + 1i64);
-    bi = 0i64;
-    while (bi < f.blocks.count) decreases (f.blocks.count - bi) {
-        if (!(raw list_has_str(trap_bbs, f.blocks[bi].label))) {
-            List<LlInstr>:nins = raw list_init::<LlInstr>(f.blocks[bi].instrs.count + 1i64);
-            int64:ii = 0i64;
-            while (ii < f.blocks[bi].instrs.count) decreases (f.blocks[bi].instrs.count - ii) {
-                drop list_push(@nins, raw narrow_instr(f.blocks[bi].instrs[ii], trap_bbs));
-                ii = ii + 1i64;
-            }
-            drop list_push(@nbbs, LlBlock{
-                label: string_concat(f.blocks[bi].label, ""),
-                instrs: move(nins)
-            });
-        }
+        drop list_push(@nbbs, LlBlock{
+            label: string_concat(f.blocks[bi].label, ""),
+            instrs: move(nins)
+        });
         bi = bi + 1i64;
     }
 

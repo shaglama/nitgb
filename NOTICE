@@ -9,7 +9,7 @@ Made with Gemini 4 Carbon
  1. Nitpick Standard Library Support Modules (`lib/nhash.npk`, `lib/nproc.npk`, `lib/nsys.npk`)
     Bundled unmodified from the Nitpick compiler and runtime repository
     (`alternative-intelligence-cp/nitpick`, `https://github.com/alternative-intelligence-cp/nitpick`,
-    commit `3f8b455`), licensed under the Apache License, Version 2.0:
+    commit `2ab8d2c4`), licensed under the Apache License, Version 2.0:
     https://www.apache.org/licenses/LICENSE-2.0
 
  2. DMG Hardware Register & Flag Naming Convention (`sdk/hw.npk`, `sdk/ppu.npk`, `sdk/oam.npk`, `sdk/joypad.npk`)

@@ -135,7 +135,7 @@ pub async func:run_nikos_on_bc = NikosResult(
 
     Path:ep = relay path_parse(ikos_exe);
     Proc:pr = relay proc_spawn(ep, @a, env_p);
-    Result<ProcExit>:wx = await proc_wait(move(pr), raw duration_secs(60i64));
+    Result<ProcExit>:wx = await proc_wait(move(pr), raw duration_secs(900i64));
     if (wx.is_error) {
         pass NikosResult{ ran: true, passed: false, summary: "ikos-analyzer timed out or failed to wait" };
     }

@@ -94,7 +94,12 @@ func:which_tool2 = string(string:primary_env, string:fallback_env, string:bin_na
         string:ev2 = raw env_lookup(fallback_env);
         if (raw file_is_executable(ev2)) { pass ev2; }
     }
-    pass (raw which_on_path(bin_name));
+    string:hit = raw which_on_path(bin_name);
+    if (hit.len > 0i64) { pass hit; }
+    if (string_equals(bin_name, "opt")) { pass (raw which_on_path("opt-20")); }
+    if (string_equals(bin_name, "llc")) { pass (raw which_on_path("llc-20")); }
+    if (string_equals(bin_name, "ld.lld")) { pass (raw which_on_path("ld.lld-20")); }
+    pass "";
 };
 
 func:which_ikos_analyzer = string() never fails {
@@ -400,6 +405,7 @@ pub async func:execute_nitgb_pipeline = int32(BuildOptions:opts) {
 
     string:tmp_raw_ll   = string_concat(tmp_dir, "/raw.ll");
     string:tmp_nikos_ll = string_concat(tmp_dir, "/nikos.ll");
+    string:tmp_nikos_ns = string_concat(tmp_dir, "/nikos_ns.ll");
     string:tmp_opt_ll   = string_concat(tmp_dir, "/opt.ll");
     string:tmp_opt_bc   = string_concat(tmp_dir, "/opt.bc");
     string:tmp_ikos_db  = string_concat(tmp_dir, "/nikos.db");
@@ -414,6 +420,7 @@ pub async func:execute_nitgb_pipeline = int32(BuildOptions:opts) {
     defer {
         drop unlink_if_exists(tmp_raw_ll);
         drop unlink_if_exists(tmp_nikos_ll);
+        drop unlink_if_exists(tmp_nikos_ns);
         drop unlink_if_exists(tmp_opt_ll);
         drop unlink_if_exists(tmp_opt_bc);
         drop unlink_if_exists(tmp_ikos_db);
@@ -501,14 +508,47 @@ pub async func:execute_nitgb_pipeline = int32(BuildOptions:opts) {
             relay await eprint_str("error: failed to write closed NIKOS harness IR\n");
             pass 1i32;
         }
-        List<string>:bc_args = raw list_init::<string>(4i64);
+        List<string>:bc_args = raw list_init::<string>(6i64);
+        drop list_push(@bc_args, "-S");
         drop list_push(@bc_args, "--passes=function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,lower-switch),dce");
         drop list_push(@bc_args, string_concat(tmp_nikos_ll, ""));
         drop list_push(@bc_args, "-o");
-        drop list_push(@bc_args, string_concat(tmp_opt_bc, ""));
+        drop list_push(@bc_args, string_concat(tmp_opt_ll, ""));
         CmdOut:r_bc = relay await spawn_and_wait_cmd(tc.opt, bc_args, @env_blk, 60i64);
         if ((!r_bc.exited) || (r_bc.status != 0i64)) {
             relay await eprint_str(r_bc.stderr_txt);
+            pass 1i32;
+        }
+        string:py = raw which_on_path("python3");
+        string:sel_script = "scripts/lower_select_for_nikos.py";
+        if (py.len == 0i64) {
+            relay await eprint_str("error: --nikos requires python3 to lower select/freeze for IKOS\n");
+            pass 1i32;
+        }
+        bool:script_ok = false;
+        discard(raw read_file_safe(sel_script, @script_ok));
+        if (!script_ok) {
+            relay await eprint_str("error: --nikos requires scripts/lower_select_for_nikos.py from the nitgb repository root\n");
+            pass 1i32;
+        }
+        List<string>:sel_args = raw list_init::<string>(4i64);
+        drop list_push(@sel_args, "-Werror");
+        drop list_push(@sel_args, "-B");
+        drop list_push(@sel_args, string_concat(sel_script, ""));
+        drop list_push(@sel_args, string_concat(tmp_opt_ll, ""));
+        drop list_push(@sel_args, string_concat(tmp_nikos_ns, ""));
+        CmdOut:r_sel = relay await spawn_and_wait_cmd(py, sel_args, @env_blk, 30i64);
+        if ((!r_sel.exited) || (r_sel.status != 0i64)) {
+            relay await eprint_str(string_concat("error: NIKOS select lowering failed:\n", r_sel.stderr_txt));
+            pass 1i32;
+        }
+        List<string>:bc2_args = raw list_init::<string>(4i64);
+        drop list_push(@bc2_args, string_concat(tmp_nikos_ns, ""));
+        drop list_push(@bc2_args, "-o");
+        drop list_push(@bc2_args, string_concat(tmp_opt_bc, ""));
+        CmdOut:r_bc2 = relay await spawn_and_wait_cmd(tc.opt, bc2_args, @env_blk, 60i64);
+        if ((!r_bc2.exited) || (r_bc2.status != 0i64)) {
+            relay await eprint_str(r_bc2.stderr_txt);
             pass 1i32;
         }
         drop unlink_if_exists(tmp_ikos_db);

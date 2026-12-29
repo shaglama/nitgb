@@ -16,7 +16,60 @@ pub struct:IsrClobberResult = {
     List<CompilerDiag>:diags;
 };
 
-pub func:audit_single_isr = IsrAuditRow(Sm83Fn:isr_fn, List<CompilerDiag>->:diags) never fails {
+func:callee_transitive_clobber = uint8(string:sym, List<Sm83Fn>:all_fns, List<uint8>:masks) never fails {
+    int64:i = 0i64;
+    while ((i < all_fns.count) && (i < masks.count)) decreases (all_fns.count - i) {
+        if (string_equals(all_fns[i].asm_fn_sym, sym)) {
+            pass masks[i];
+        }
+        i = i + 1i64;
+    }
+    pass 0u8;
+};
+
+func:compute_transitive_clobbers = List<uint8>(List<Sm83Fn>:fns) never fails {
+    List<uint8>:fclob = raw list_init::<uint8>(fns.count + 1i64);
+    int64:i = 0i64;
+    while (i < fns.count) decreases (fns.count - i) {
+        uint8:m = 0u8;
+        int64:ki = 0i64;
+        while (ki < fns[i].items.count) decreases (fns[i].items.count - ki) {
+            if (fns[i].items[ki].kind == Sm83ItemKind.Insn) {
+                m = m | fns[i].items[ki].clob_mask;
+                if (fns[i].items[ki].triggers_oam_dma) { m = m | CLOB_A | CLOB_F; }
+            }
+            ki = ki + 1i64;
+        }
+        drop list_push(@fclob, m);
+        i = i + 1i64;
+    }
+    int64:max_iter = fns.count + 2i64;
+    bool:changed = true;
+    int64:it = 0i64;
+    while (changed && (it < max_iter)) decreases (max_iter - it) {
+        it = it + 1i64;
+        changed = false;
+        int64:fi = 0i64;
+        while (fi < fns.count) decreases (fns.count - fi) {
+            uint8:acc = fclob[fi];
+            int64:kj = 0i64;
+            while (kj < fns[fi].items.count) decreases (fns[fi].items.count - kj) {
+                if (fns[fi].items[kj].is_call) {
+                    acc = acc | (raw callee_transitive_clobber(fns[fi].items[kj].callee_sym, fns, fclob));
+                }
+                kj = kj + 1i64;
+            }
+            if (acc != fclob[fi]) {
+                fclob[fi] = acc;
+                changed = true;
+            }
+            fi = fi + 1i64;
+        }
+    }
+    pass fclob;
+};
+
+pub func:audit_single_isr = IsrAuditRow(Sm83Fn:isr_fn, List<Sm83Fn>:all_fns, List<uint8>:callee_masks, List<CompilerDiag>->:diags) never fails {
     List<uint8>:push_lifo = raw list_init::<uint8>(8i64);
     List<uint8>:pop_list  = raw list_init::<uint8>(8i64);
     uint8:pushed_mask = 0u8;
@@ -42,6 +95,9 @@ pub func:audit_single_isr = IsrAuditRow(Sm83Fn:isr_fn, List<CompilerDiag>->:diag
                         saw_reti = true;
                     } else {
                         body_clob = body_clob | isr_fn.items[i].clob_mask;
+                        if (isr_fn.items[i].is_call) {
+                            body_clob = body_clob | (raw callee_transitive_clobber(isr_fn.items[i].callee_sym, all_fns, callee_masks));
+                        }
                     }
                 }
             }
@@ -95,14 +151,15 @@ pub func:audit_single_isr = IsrAuditRow(Sm83Fn:isr_fn, List<CompilerDiag>->:diag
     };
 };
 
-pub func:verify_all_isrs_clobber = IsrClobberResult(List<Sm83Fn>:isr_wrappers) never fails {
+pub func:verify_all_isrs_clobber = IsrClobberResult(List<Sm83Fn>:isr_wrappers, List<Sm83Fn>:all_fns) never fails {
     List<IsrAuditRow>:rows = raw list_init::<IsrAuditRow>(isr_wrappers.count + 1i64);
     List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
     bool:all_ok = true;
+    List<uint8>:masks = raw compute_transitive_clobbers(all_fns);
 
     int64:i = 0i64;
     while (i < isr_wrappers.count) decreases (isr_wrappers.count - i) {
-        IsrAuditRow:r = raw audit_single_isr(isr_wrappers[i], @diags);
+        IsrAuditRow:r = raw audit_single_isr(isr_wrappers[i], all_fns, masks, @diags);
         if (!r.passed) { all_ok = false; }
         drop list_push(@rows, move(r));
         i = i + 1i64;

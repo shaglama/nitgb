@@ -39,7 +39,8 @@ func:main = int32(cstring[]:_~argv) {
     };
     List<Sm83Fn>:isrs1 = raw list_init::<Sm83Fn>(2i64);
     drop list_push(@isrs1, move(bug1_fn));
-    IsrClobberResult:r1 = raw verify_all_isrs_clobber(isrs1);
+    List<Sm83Fn>:empty_callees = raw list_init::<Sm83Fn>(1i64);
+    IsrClobberResult:r1 = raw verify_all_isrs_clobber(isrs1, empty_callees);
     if (r1.all_passed || (r1.rows[0i64].unsaved_mask != (CLOB_F => int32)) || (r1.diags[0i64].code != 1001i32)) {
         exit 10i32;
     }
@@ -69,7 +70,7 @@ func:main = int32(cstring[]:_~argv) {
     };
     List<Sm83Fn>:isrs2 = raw list_init::<Sm83Fn>(2i64);
     drop list_push(@isrs2, move(ok1_fn));
-    IsrClobberResult:r2 = raw verify_all_isrs_clobber(isrs2);
+    IsrClobberResult:r2 = raw verify_all_isrs_clobber(isrs2, empty_callees);
     if ((!r2.all_passed) || (r2.rows[0i64].unsaved_mask != 0i32)) {
         exit 11i32;
     }
@@ -158,7 +159,7 @@ func:main = int32(cstring[]:_~argv) {
     drop list_push(@(fp.fn_frames), FnFrame{ llvm_name: "@v2", asm_fn_sym: "f_vbl2", root: RootKind.VBlankRoot, dag_depth: 1i32, hram_bytes: 0i32, wram_bytes: 1i32, slots: move(sl_vbl_bad) });
     if (raw verify_frame_preemption_disjoint(fp)) { exit 16i32; }
 
-    string:valid_min_asm = "SECTION \"Vec_Rst0\", ROM0[$0000]\n    ret\n    ds 7, $00\nSECTION \"Cart_Header\", ROM0[$0100]\n    nop\n    jp f_nitgb_boot\n    ds 48, $00\nf_nitgb_boot::\n    di\n    ld hl, $C000\n    ld hl, $FF8A\n    ld sp, v_stack_top\nLOAD \"HRAM_OamDma\", HRAM[$FF80]\nh_oam_dma::\n    ASSERT (h_oam_dma_end - h_oam_dma) <= 10\nENDL\n";
+    string:valid_min_asm = "SECTION \"Vec_Rst0\", ROM0[$0000]\n    ret\n    ds 7, $00\nSECTION \"Vec_VBlank\", ROM0[$0040]\n    reti\nSECTION \"Vec_Stat\", ROM0[$0048]\n    reti\nSECTION \"Vec_Timer\", ROM0[$0050]\n    reti\nSECTION \"Vec_Serial\", ROM0[$0058]\n    reti\nSECTION \"Vec_Joypad\", ROM0[$0060]\n    reti\nSECTION \"Cart_Header\", ROM0[$0100]\n    nop\n    jp f_nitgb_boot\n    ds 48, $00\nSECTION \"ROM0_Boot\", ROM0[$0150]\nf_nitgb_boot::\n    di\n    ld hl, $C000\n    ld hl, $FF8A\n    ld sp, v_stack_top\nLOAD \"HRAM_OamDma\", HRAM[$FF80]\nh_oam_dma::\n    ASSERT (h_oam_dma_end - h_oam_dma) <= 10\nENDL\n";
     EmittedProgram:ep_min = EmittedProgram{
         asm_text: string_concat(valid_min_asm, ""),
         sm83_fns: raw list_init::<Sm83Fn>(1i64),
@@ -301,7 +302,7 @@ func:main = int32(cstring[]:_~argv) {
         diags: raw list_init::<CompilerDiag>(1i64)
     };
     EmittedProgram:ep_ovf = EmittedProgram{
-        asm_text: move(valid_min_asm),
+        asm_text: string_concat(valid_min_asm, ""),
         sm83_fns: raw list_init::<Sm83Fn>(1i64),
         isr_wrappers: raw list_init::<Sm83Fn>(1i64),
         source_map: raw list_init::<SourceMapRow>(1i64),
@@ -346,8 +347,41 @@ func:main = int32(cstring[]:_~argv) {
     drop list_push(@stat_mid_list, move(stat_mid_fn));
     WcetVerifyResult:w_stat_mid = raw verify_all_wcet(empty_fns, stat_mid_list, true);
     if (w_stat_mid.all_passed || (w_stat_mid.diags.count == 0i64) || (w_stat_mid.diags[0i64].code != 1003i32)) {
-        exit 27i32;
+        exit 29i32;
     }
+
+    // Cross-bank `jp f_*` must fail pre-link NITGB-VERIFY-006, same as `call`.
+    List<Sm83Item>:jp_items = raw list_init::<Sm83Item>(4i64);
+    drop mir_emit_jr(@jp_items, Sm83Cond.Always, "f_sector2_fn", 10i32, 3i32);
+    Sm83Fn:fn_jp = Sm83Fn{
+        llvm_name: "@b1jp", asm_fn_sym: "f_sector1_fn", section_name: "C1", section_kind: "ROMX, BANK[1]",
+        bank: 1i32, root: RootKind.MainRoot, is_isr_wrapper: false, vector_hex: "", npk_file: "m.npk", items: move(jp_items)
+    };
+    List<Sm83Fn>:jpfns = raw list_init::<Sm83Fn>(3i64);
+    drop list_push(@jpfns, move(fn_jp));
+    drop list_push(@jpfns, Sm83Fn{
+        llvm_name: "@b2", asm_fn_sym: "f_sector2_fn", section_name: "C2", section_kind: "ROMX, BANK[2]",
+        bank: 2i32, root: RootKind.MainRoot, is_isr_wrapper: false, vector_hex: "", npk_file: "m.npk", items: raw list_init::<Sm83Item>(1i64)
+    });
+    List<CompilerDiag>:jp_diags = raw verify_rom0_logo_and_banking(valid_min_asm, cm, fp, jpfns, "m.npk");
+    bool:saw_jp_1006 = false;
+    int64:jpi = 0i64;
+    while (jpi < jp_diags.count) decreases (jp_diags.count - jpi) {
+        if (jp_diags[jpi].code == 1006i32) { saw_jp_1006 = true; }
+        jpi = jpi + 1i64;
+    }
+    if (!saw_jp_1006) { exit 30i32; }
+
+    // Missing boot clear / DMA ASSERT must fail NITGB-VERIFY-004.
+    string:no_clear_asm = "SECTION \"Vec_Rst0\", ROM0[$0000]\n    ret\nSECTION \"Vec_VBlank\", ROM0[$0040]\n    reti\nSECTION \"Vec_Stat\", ROM0[$0048]\n    reti\nSECTION \"Vec_Timer\", ROM0[$0050]\n    reti\nSECTION \"Vec_Serial\", ROM0[$0058]\n    reti\nSECTION \"Vec_Joypad\", ROM0[$0060]\n    reti\nSECTION \"Cart_Header\", ROM0[$0100]\n    ds 48, $00\nSECTION \"ROM0_Boot\", ROM0[$0150]\nf_nitgb_boot::\n    ld sp, v_stack_top\n";
+    List<CompilerDiag>:clr_diags = raw verify_rom0_logo_and_banking(no_clear_asm, cm, fp, raw list_init::<Sm83Fn>(1i64), "m.npk");
+    bool:saw_1004 = false;
+    int64:ci4 = 0i64;
+    while (ci4 < clr_diags.count) decreases (clr_diags.count - ci4) {
+        if (clr_diags[ci4].code == 1004i32) { saw_1004 = true; }
+        ci4 = ci4 + 1i64;
+    }
+    if (!saw_1004) { exit 31i32; }
 
     exit 0i32;
 };

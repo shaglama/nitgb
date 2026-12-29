@@ -309,7 +309,17 @@ func:main = int32(cstring[]:_~argv) {
 
     // 8. Round-5 `A1`, `A2`, `A4`, `A5`, `B1` (`HBlankToken`) regressions:
     // R5-A1: Direct call to a cartridge entry hook MUST fail `2002`!
-    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_init(ptr %lcd, ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.on_update(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 130i32; }
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_init(ptr %lcd, ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.on_update(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 130i32; }
+    CoreCompileOutput:hook_call_res = raw compile_ll_to_sm83("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %v = load i8, ptr %s\n  store i8 %v, ptr %s\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.neg.on_init(ptr %lcd, ptr %s) {\nentry:\n  %r = call { i32 } @npk.neg.on_update(ptr %s)\n  ret { i32 } zeroinitializer\n}\n", base_toml, "neg.npk", "neg.asm");
+    bool:saw_hook_msg = false;
+    int64:hmi = 0i64;
+    while (hmi < hook_call_res.report.diags.count) decreases (hook_call_res.report.diags.count - hmi) {
+        if ((raw find_sub_from(hook_call_res.report.diags[hmi].message, "Direct call to cartridge entry hook", 0i64)) >= 0i64) {
+            saw_hook_msg = true;
+        }
+        hmi = hmi + 1i64;
+    }
+    if (!saw_hook_msg) { exit 136i32; }
 
     // R5-A2: Function whose entry block unconditionally calls `@npk_trap` MUST fail `2002`!
     if (!(raw check_2002("declare void @npk_trap(i32)\n%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  call void @npk_trap(i32 1)\n  unreachable\n}\n", base_toml))) { exit 131i32; }
@@ -324,6 +334,15 @@ func:main = int32(cstring[]:_~argv) {
     // R5-B1: `uint8`-backed `HBlankToken` return & store MUST compile cleanly!
     string:r5_hb_ok = "%HBlankToken = type { i8 }\n%GameState = type { i8 }\ndefine { %HBlankToken, i32 } @npk.neg.mk_hb() {\nentry:\n  ret { %HBlankToken, i32 } { %HBlankToken { i8 80 }, i32 0 }\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { %HBlankToken, i32 } @npk.neg.mk_hb()\n  %t = extractvalue { %HBlankToken, i32 } %c, 0\n  store %HBlankToken %t, ptr %s\n  ret { i32 } zeroinitializer\n}\n";
     if (!((raw compile_ll_to_sm83(r5_hb_ok, base_toml, "neg.npk", "neg.asm")).ok)) { exit 135i32; }
+
+    // Duplicate hook names must be refused.
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.player.on_update(ptr %s) {\nentry:\n  ret { i32 } zeroinitializer\n}\ndefine { i32 } @npk.main.on_update(ptr %s) {\nentry:\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 137i32; }
+
+    // `alloca` with an element count must be refused.
+    if (!(raw check_2002("%GameState = type { i8 }\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %p = alloca i8, i32 4\n  store i8 1, ptr %p\n  ret { i32 } zeroinitializer\n}\n", base_toml))) { exit 138i32; }
+
+    // Returning a banked-constant pointer must be refused.
+    if (!(raw check_2002("@npk.neg.romx_b2_lut = private unnamed_addr constant [2 x i8] [i8 11, i8 22]\n%GameState = type { i8 }\ndefine { ptr, i32 } @npk.neg.romx_b2_retp() {\nentry:\n  %r = insertvalue { ptr, i32 } zeroinitializer, ptr @npk.neg.romx_b2_lut, 0\n  ret { ptr, i32 } %r\n}\ndefine { i32 } @npk.neg.on_update(ptr %s) {\nentry:\n  %c = call { ptr, i32 } @npk.neg.romx_b2_retp()\n  ret { i32 } zeroinitializer\n}\n", mbc5_4_toml))) { exit 139i32; }
 
     exit 0i32;
 };

@@ -43,18 +43,35 @@ pub func:is_hw_or_llvm_intrinsic = bool(string:sym) never fails {
     pass false;
 };
 
-pub func:find_fn_by_hook = int32(LlModule:m, string:hook_name) never fails {
-    if (hook_name.len == 0i64) { pass -1i32; }
+pub func:count_fn_by_hook = int32(LlModule:m, string:hook_name) never fails {
+    if (hook_name.len == 0i64) { pass 0i32; }
     string:dot_suf = string_concat(".", hook_name);
+    int32:n = 0i32;
     int64:i = 0i64;
     while (i < m.fns.count) decreases (m.fns.count - i) {
         string:nm = string_concat(m.fns[i].llvm_name, "");
         if (string_equals(nm, string_concat("@", hook_name)) || (raw str_ends(nm, dot_suf))) {
-            pass (i =>! int32);
+            n = n + 1i32;
         }
         i = i + 1i64;
     }
-    pass -1i32;
+    pass n;
+};
+
+pub func:find_fn_by_hook = int32(LlModule:m, string:hook_name) never fails {
+    if (hook_name.len == 0i64) { pass -1i32; }
+    string:dot_suf = string_concat(".", hook_name);
+    int32:found = -1i32;
+    int64:i = 0i64;
+    while (i < m.fns.count) decreases (m.fns.count - i) {
+        string:nm = string_concat(m.fns[i].llvm_name, "");
+        if (string_equals(nm, string_concat("@", hook_name)) || (raw str_ends(nm, dot_suf))) {
+            if (found >= 0i32) { pass -2i32; }
+            found = i =>! int32;
+        }
+        i = i + 1i64;
+    }
+    pass found;
 };
 
 pub func:find_fn_exact = int32(LlModule:m, string:llvm_sym) never fails {
@@ -121,6 +138,26 @@ pub func:build_callgraph = CallGraph(LlModule:m, CartManifest:cm) never fails {
     int32:i_timer  = raw find_fn_by_hook(m, cm.fn_timer);
     int32:i_serial = raw find_fn_by_hook(m, cm.fn_serial);
     int32:i_joypad = raw find_fn_by_hook(m, cm.fn_joypad);
+
+    if ((i_init == -2i32) || (i_update == -2i32) || (i_vblank == -2i32) || (i_stat == -2i32) ||
+        (i_timer == -2i32) || (i_serial == -2i32) || (i_joypad == -2i32)) {
+        drop list_push(@diags, CompilerDiag{
+            code: 2002i32,
+            is_error: true,
+            file_path: string_concat(m.source_file, ""),
+            line: 1i32,
+            col: 1i32,
+            asm_line: 0i32,
+            message: "NITGB-LOWER-002: Two or more functions match the same cartridge hook name; hook lookup must be unique"
+        });
+        if (i_init == -2i32)   { i_init = -1i32; }
+        if (i_update == -2i32) { i_update = -1i32; }
+        if (i_vblank == -2i32) { i_vblank = -1i32; }
+        if (i_stat == -2i32)   { i_stat = -1i32; }
+        if (i_timer == -2i32)  { i_timer = -1i32; }
+        if (i_serial == -2i32) { i_serial = -1i32; }
+        if (i_joypad == -2i32) { i_joypad = -1i32; }
+    }
 
     if (i_init >= 0i32)   { nodes[i_init => int64].root_mask   = nodes[i_init => int64].root_mask | ROOT_BIT_MAIN; }
     if (i_update >= 0i32) { nodes[i_update => int64].root_mask = nodes[i_update => int64].root_mask | ROOT_BIT_MAIN; }

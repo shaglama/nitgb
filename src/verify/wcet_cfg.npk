@@ -17,6 +17,8 @@ pub struct:WcetVerifyResult = {
 
 struct:FnCostMemo = {
     int32:tcycles;
+    int32:pre_wait_tcycles;
+    bool:has_wait;
     bool:has_dma;
     bool:has_unbounded_loop;
 };
@@ -43,7 +45,109 @@ func:known_microloop_trips = int32(string:lbl) never fails {
         (raw str_starts(lbl, ".l_d16"))  || (raw str_starts(lbl, ".l_gepm16"))) {
         pass 16i32;
     }
+    // Trap halt loops never return; they are not user WCET loops.
+    if (raw str_starts(lbl, ".l_trap_")) {
+        pass 1i32;
+    }
     pass -1i32;
+};
+
+func:mir_label_index = int64(Sm83Fn:sf, string:lbl) never fails {
+    int64:i = 0i64;
+    while (i < sf.items.count) decreases (sf.items.count - i) {
+        if ((sf.items[i].kind == Sm83ItemKind.Label) && string_equals(sf.items[i].text, lbl)) {
+            pass i;
+        }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+func:is_wait_loop_branch = bool(bool:is_branch, string:target_label) never fails {
+    pass (is_branch && (raw str_starts(target_label, ".l_whb_")));
+};
+
+func:callee_memo_of = FnCostMemo(string:sym, List<Sm83Fn>:all_fns, List<FnCostMemo>:callee_costs) never fails {
+    int64:i = 0i64;
+    while ((i < all_fns.count) && (i < callee_costs.count)) decreases (all_fns.count - i) {
+        if (string_equals(all_fns[i].asm_fn_sym, sym)) {
+            pass callee_costs[i];
+        }
+        i = i + 1i64;
+    }
+    pass FnCostMemo{ tcycles: 0i32, pre_wait_tcycles: 0i32, has_wait: false, has_dma: false, has_unbounded_loop: false };
+};
+
+// Longest wait-to-wait (or wait-to-ret) span on the StatRoot CFG. Wait-loop back-edges are not followed;
+// a wait that a branch can skip does not split the 80 T window.
+func:stat_path_max_span = int64(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnCostMemo>:callee_costs) never fails {
+    int64:n = sf.items.count;
+    if (n <= 0i64) { pass 0i64; }
+    List<int64>:wl_idx = raw list_init::<int64>(8i64);
+    List<int64>:wl_span = raw list_init::<int64>(8i64);
+    drop list_push(@wl_idx, 0i64);
+    drop list_push(@wl_span, 0i64);
+    int64:best = 0i64;
+    int64:steps = 0i64;
+    int64:step_lim = (n * 8i64) + 16i64;
+    while ((wl_idx.count > 0i64) && (steps < step_lim)) decreases (step_lim - steps) {
+        steps = steps + 1i64;
+        int64:last = wl_idx.count - 1i64;
+        int64:idx = wl_idx[last];
+        int64:span = wl_span[last];
+        discard(raw list_pop(@wl_idx));
+        discard(raw list_pop(@wl_span));
+        if ((idx < 0i64) || (idx >= n)) {
+            if (span > best) { best = span; }
+            continue;
+        }
+        int64:next_span = span;
+        if (sf.items[idx].kind == Sm83ItemKind.Insn) {
+            next_span = next_span + (sf.items[idx].tcycles => int64);
+            if (sf.items[idx].triggers_oam_dma) {
+                next_span = next_span + 648i64;
+            } else {
+                if (sf.items[idx].is_call) {
+                    FnCostMemo:cm = raw callee_memo_of(sf.items[idx].callee_sym, all_fns, callee_costs);
+                    if (cm.has_wait) {
+                        next_span = next_span + (cm.pre_wait_tcycles => int64);
+                        if (next_span > best) { best = next_span; }
+                        next_span = cm.tcycles => int64;
+                    } else {
+                        next_span = next_span + (cm.tcycles => int64);
+                    }
+                }
+            }
+            if (next_span > 100000i64) { next_span = 100000i64; }
+            if (raw is_wait_loop_branch(sf.items[idx].is_branch, sf.items[idx].target_label)) {
+                // Stay in the wait loop without charging the 80 T window; fall through to post-wait with span 0.
+                drop list_push(@wl_idx, idx + 1i64);
+                drop list_push(@wl_span, 0i64);
+                continue;
+            }
+            if (sf.items[idx].is_ret) {
+                if (next_span > best) { best = next_span; }
+                continue;
+            }
+            if (sf.items[idx].is_branch) {
+                int64:tgt = raw mir_label_index(sf, sf.items[idx].target_label);
+                if (sf.items[idx].cond != Sm83Cond.Always) {
+                    drop list_push(@wl_idx, idx + 1i64);
+                    drop list_push(@wl_span, next_span);
+                }
+                if (tgt >= 0i64) {
+                    drop list_push(@wl_idx, tgt);
+                    drop list_push(@wl_span, next_span);
+                } else {
+                    if (next_span > best) { best = next_span; }
+                }
+                continue;
+            }
+        }
+        drop list_push(@wl_idx, idx + 1i64);
+        drop list_push(@wl_span, next_span);
+    }
+    pass best;
 };
 
 // Computes conservative worst-case T-cycles of a single `Sm83Fn` body:
@@ -168,7 +272,13 @@ func:compute_fn_self_cost = FnCostMemo(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnC
                         int64:ci = 0i64;
                         while ((ci < all_fns.count) && (ci < callee_costs.count)) decreases (all_fns.count - ci) {
                             if (string_equals(all_fns[ci].asm_fn_sym, sf.items[i].callee_sym)) {
-                                sp_cur = sp_cur + ((callee_costs[ci].tcycles => int64) * w);
+                                if ((sf.root == RootKind.StatRoot) && callee_costs[ci].has_wait) {
+                                    sp_cur = sp_cur + ((callee_costs[ci].pre_wait_tcycles => int64) * w);
+                                    if (sp_cur > total64) { total64 = sp_cur; }
+                                    sp_cur = (callee_costs[ci].tcycles => int64) * w;
+                                } else {
+                                    sp_cur = sp_cur + ((callee_costs[ci].tcycles => int64) * w);
+                                }
                                 if (callee_costs[ci].has_dma) {
                                     dma = true;
                                     if (w > 1i64) {
@@ -193,8 +303,48 @@ func:compute_fn_self_cost = FnCostMemo(Sm83Fn:sf, List<Sm83Fn>:all_fns, List<FnC
     }
 
     if (saw_unbounded) { total64 = 100000i64; }
+
+    int32:pre_wait = total64 =>! int32;
+    bool:has_wait = false;
+    if (sf.root == RootKind.StatRoot) {
+        has_wait = (first_wait_end > 0i64);
+        int64:pre_acc = 0i64;
+        int64:pj = 0i64;
+        while (pj < first_wait_end) decreases (first_wait_end - pj) {
+            if (sf.items[pj].kind == Sm83ItemKind.Insn) {
+                pre_acc = pre_acc + (sf.items[pj].tcycles => int64);
+                if (sf.items[pj].is_call) {
+                    int64:pci2 = 0i64;
+                    while ((pci2 < all_fns.count) && (pci2 < callee_costs.count)) decreases (all_fns.count - pci2) {
+                        if (string_equals(all_fns[pci2].asm_fn_sym, sf.items[pj].callee_sym)) {
+                            pre_acc = pre_acc + (callee_costs[pci2].pre_wait_tcycles => int64);
+                            if (!callee_costs[pci2].has_wait) {
+                                pre_acc = pre_acc + (callee_costs[pci2].tcycles => int64);
+                            }
+                            break;
+                        }
+                        pci2 = pci2 + 1i64;
+                    }
+                }
+            }
+            pj = pj + 1i64;
+        }
+        if (pre_acc > 100000i64) { pre_acc = 100000i64; }
+        pre_wait = pre_acc =>! int32;
+        if (!has_wait) { pre_wait = 0i32; }
+    }
+
+    // Path-sensitive StatRoot spans: a wait that is not on every path must not split the 80 T window.
+    if ((sf.root == RootKind.StatRoot) && (!saw_unbounded)) {
+        int64:path_max = raw stat_path_max_span(sf, all_fns, callee_costs);
+        if (path_max > total64) { total64 = path_max; }
+        if (total64 > 100000i64) { total64 = 100000i64; }
+    }
+
     pass FnCostMemo{
         tcycles: total64 =>! int32,
+        pre_wait_tcycles: pre_wait,
+        has_wait: has_wait,
         has_dma: dma,
         has_unbounded_loop: saw_unbounded
     };
@@ -209,7 +359,7 @@ pub func:verify_all_wcet = WcetVerifyResult(
     List<FnCostMemo>:costs = raw list_init::<FnCostMemo>(sm83_fns.count + 1i64);
     int64:i = 0i64;
     while (i < sm83_fns.count) decreases (sm83_fns.count - i) {
-        drop list_push(@costs, FnCostMemo{ tcycles: 0i32, has_dma: false, has_unbounded_loop: false });
+        drop list_push(@costs, FnCostMemo{ tcycles: 0i32, pre_wait_tcycles: 0i32, has_wait: false, has_dma: false, has_unbounded_loop: false });
         i = i + 1i64;
     }
 

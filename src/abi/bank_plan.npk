@@ -142,9 +142,17 @@ func:audit_fn_banked_consts = NIL(
 
     // 2. Propagate pointers derived from `@romx_b<N>` constants (`Gep`, `Move`, `Select`, `Phi`) and refuse cross-bank / return escape!
     bool:changed = true;
-    int32:guard = 8i32;
-    while (changed && (guard > 0i32)) decreases guard {
-        guard = guard - 1i32;
+    int32:guard = 0i32;
+    int64:instr_n = 0i64;
+    int64:bcnt = 0i64;
+    while (bcnt < f.blocks.count) decreases (f.blocks.count - bcnt) {
+        instr_n = instr_n + f.blocks[bcnt].instrs.count;
+        bcnt = bcnt + 1i64;
+    }
+    int32:guard_lim = (instr_n =>! int32) + 2i32;
+    if (guard_lim < 8i32) { guard_lim = 8i32; }
+    while (changed && (guard < guard_lim)) decreases (guard_lim - guard) {
+        guard = guard + 1i32;
         changed = false;
         int64:b2 = 0i64;
         while (b2 < f.blocks.count) decreases (f.blocks.count - b2) {
@@ -178,6 +186,12 @@ func:audit_fn_banked_consts = NIL(
             }
             b2 = b2 + 1i64;
         }
+    }
+    if (changed) {
+        drop list_push(diags, raw make_diag(
+            2002i32, true, source_file, 1i32, 1i32, 0i32,
+            string_concat("NITGB-LOWER-002: Banked-constant pointer tracking did not settle in ", f.llvm_name)
+        ));
     }
 
     int64:b3 = 0i64;

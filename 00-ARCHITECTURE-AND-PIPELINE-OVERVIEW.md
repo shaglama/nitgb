@@ -71,13 +71,13 @@ Following Nitpick Decision `D-206`, `nitgb` separates pure compilation/verificat
     3. Runs LLVM `20.1.8` `opt` with the pinned SM83 pass pipeline (Section 3).
     4. Runs `compile_ll_with_raw_to_sm83` in-process to lower SM83 `.asm`, verify `NITGB-VERIFY-001`..`007`, and optionally write `wcet_report.json`, `isr_audit.json`, `frame_map.json`, `source_map.json`, and `diagnostics.json` to `--report-dir` (exiting `3` on any report write error).
     5. When `--nikos` is requested, builds a closed single-call hook harness sized to the cartridge's real `GameState` (`[<game_state_bytes> x i8]`) invoking one call of each defined entry hook (`on_init`, `on_update`, `on_vblank`, `on_stat`, `on_timer`, `on_serial`, `on_joypad`) from zeroed state with constant-stubbed hardware reads (`sdk/hw.npk` returns `255u8` from `nitgb_hw_mmio_read` and `0u8` from `nitgb_hw_vram_read`), emits bitcode `.bc`, and runs `ikos-analyzer` + `ikos-report`, failing if any unsafe check or warning is reported.
-    6. Spawns **`nitsm83`** (`--sym <tmpdir>/cart.sym --dmg [--tiny] --cartridge <type> --pad 0 --title <TITLE>`) or **`RGBDS`** (`rgbasm` + `rgblink -d [-t] -p 0 -n <tmpdir>/cart.sym` + `rgbfix -f hg -p 0 -t <TITLE> -m <CART_HEX>`, querying `rgbasm --version` for the `RomChecksumsV1.assembler` tag), remapping located `FILE:LINE:COLUMN` diagnostics back to `.npk` spans via `SourceMapV1` while passing unlocated/continuation/summary lines through verbatim.
+    6. Spawns **`nitsm83`** (`--sym <tmpdir>/cart.sym --dmg [--tiny] --cartridge <type> --pad 0 --title <TITLE>`) or **`RGBDS`** (`rgbasm` + `rgblink -d [-t] -p 0 -n <tmpdir>/cart.sym` + `rgbfix -f hg -p 0 -t <TITLE> -m <CART_HEX>`, querying `rgbasm --version` for the `RomChecksumsV1.assembler` tag), remapping located `FILE:LINE:COLUMN` diagnostics back to the originating `.npk` file via `SourceMapV1` while passing unlocated/continuation/summary lines through verbatim. Line/column stay `1:1` unless the LLVM IR carries `!dbg` metadata.
     7. Parses `<tmpdir>/cart.sym` (`BANK:ADDR NAME`) and runs the post-link `--sym` cross-bank direct-call and `k_*` banked-constant access audit (`NITGB-VERIFY-006`).
     8. Optionally applies `--boot-logo-file <48b.bin>` from a user-supplied file on disk, verifies the final `.gb` binary header, and writes `rom_checksums.json`.
   - `nitgb check [<dir|nitgb.toml>] [--emit-asm <out.asm>] [--report-dir <dir>] [--nikos]`:
     Runs Stages 1–5 (`npkc`, `opt`, SM83 lowering, `nitgb-verify`, and optional `NIKOS` single-call hook harness check) without invoking an assembler or writing a `.gb` ROM.
   - `nitgb verify-asm <file.asm>`:
-    Runs `nitgb`'s standalone 9-rule `nitsm83`/RGBDS reserved-word prefix, single-dot label, and numeric-`db` syntax auditor on an arbitrary `.asm` file.
+    Runs `nitgb`'s standalone 9-rule `nitsm83`/RGBDS reserved-word prefix, single-dot label, and numeric-`db` syntax auditor on an arbitrary `.asm` file. `SourceMapV1` remaps assembler `FILE:LINE:COLUMN` diagnostics to the originating `.npk` file; line/column stay `1:1` unless the LLVM IR carries `!dbg` metadata.
   - `nitgb --help` / `nitgb --version`.
   - *(Planned future subcommand: `nitgb sim` turnkey CLI wrapper around `sdk/sim.npk`; in v1.0, `sdk/sim.npk` is exercised directly as a Nitpick library by `tests/unit/test_sdk_tokens.npk`.)*
 
@@ -96,12 +96,12 @@ Following Nitpick Decision `D-206`, `nitgb` separates pure compilation/verificat
 opt --passes="function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),dce" \
     -S raw.ll -o opt.ll
 ```
-*(When `--nikos` generates bitcode `.bc` for `ikos-analyzer`, `lower-switch` is appended inside `function(...)`.)*
+*(When `--nikos` generates bitcode `.bc` for `ikos-analyzer`, `lower-switch` is appended inside `function(...)`. `scripts/lower_select_for_nikos.py` then expands `select` and `freeze` because NIKOS v2.5.2 rejects those instructions.)*
 
 Properties of this pipeline on `npkc --extra-picky=no-wildx` output:
 - Preserves every `@npk.hw.nitgb_hw_*` MMIO/PPU/APU/DMA intrinsic call in exact program order (because `ipsccp` and function inlining are omitted).
 - Promotes `alloca` struct/scalar temporaries into scalar SSA registers with `phi` nodes and structured `getelementptr` operations.
-- Leaves `@npk_trap` / `@npk_chain_reset` assertion blocks intact in `raw.ll` so `--nikos` (`ikos-analyzer`) can check the single-call hook harness over `raw.ll` before `src/ir/ll_narrow.npk` elides trap-only branches during SM83 lowering.
+- Leaves `@npk_trap` / `@npk_chain_reset` assertion blocks intact in `raw.ll` so `--nikos` (`ikos-analyzer`) can check the single-call hook harness over `raw.ll`. SM83 lowering keeps those trap blocks and emits a `di` + `.l_trap_*` halt loop.
 
 ---
 

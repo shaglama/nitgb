@@ -1,1 +1,14 @@
 .internal
+build/
+phase0-seed/build/
+__pycache__/
+*.pyc
+*.gb
+*.gbc
+*.ll
+*.bc
+*.o
+*.sym
+*.sav
+/nitgb
+/nitgb-core

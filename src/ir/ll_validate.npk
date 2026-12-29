@@ -551,6 +551,11 @@ func:try_eval_induction_phi = ValRange(
                         if ((pr == CmpPred.Ule) && (init_rng.lo < 0i64)) { pass (raw rng_unknown()); }
                         pass (raw rng_span(init_rng.lo, hi2));
                     }
+                    if ((step < 0i64) && (pr == CmpPred.Ne) && (br.lo == br.hi) && (init_rng.hi >= br.lo)) {
+                        int64:lo_ne = br.lo;
+                        if (init_rng.lo < lo_ne) { lo_ne = init_rng.lo; }
+                        pass (raw rng_span(lo_ne, init_rng.hi));
+                    }
                     if ((step < 0i64) && ((pr == CmpPred.Sgt) || (pr == CmpPred.Ugt)) && (br.lo <= init_rng.hi)) {
                         int64:lo1 = (br.lo + 1i64) + step;
                         if (init_rng.lo < lo1) { lo1 = init_rng.lo; }

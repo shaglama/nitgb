@@ -22,17 +22,29 @@ NPK_BIN_DIR="$(cd "$(dirname "${NPKC}")" && pwd)"
 if [ -z "${NPKRT_O:-}" ]; then
   if [ -f "${NPK_BIN_DIR}/npkrt.o" ]; then
     NPKRT_O="${NPK_BIN_DIR}/npkrt.o"
+  elif [ -f "${NPK_BIN_DIR}/../lib/nitpick/npkrt.o" ]; then
+    NPKRT_O="$(cd "${NPK_BIN_DIR}/../lib/nitpick" && pwd)/npkrt.o"
   elif [ -n "${NITPICK_ROOT:-}" ] && [ -f "${NITPICK_ROOT}/build/npkrt.o" ]; then
     NPKRT_O="${NITPICK_ROOT}/build/npkrt.o"
   else
-    echo "error: npkrt.o not found next to npkc (set NPKRT_O=/path/to/npkrt.o)" >&2
+    echo "error: npkrt.o not found next to npkc, in ../lib/nitpick, or in NITPICK_ROOT/build (set NPKRT_O=/path/to/npkrt.o)" >&2
     exit 2
   fi
 fi
 
-OPT="${OPT:-${NITGB_OPT:-$(command -v opt || true)}}"
-LLC="${LLC:-${NITGB_LLC:-$(command -v llc || true)}}"
-LLD="${LLD:-${NITGB_LLD:-$(command -v ld.lld || true)}}"
+find_llvm_tool() {
+  primary="$1"
+  fallback="$2"
+  if command -v "${primary}" >/dev/null 2>&1; then
+    command -v "${primary}"
+  elif command -v "${fallback}" >/dev/null 2>&1; then
+    command -v "${fallback}"
+  fi
+}
+
+OPT="${OPT:-${NITGB_OPT:-$(find_llvm_tool opt opt-20)}}"
+LLC="${LLC:-${NITGB_LLC:-$(find_llvm_tool llc llc-20)}}"
+LLD="${LLD:-${NITGB_LLD:-$(find_llvm_tool ld.lld ld.lld-20)}}"
 for tool_var in OPT LLC LLD; do
   tool_val="${!tool_var}"
   if [ -z "${tool_val}" ] || [ ! -x "${tool_val}" ]; then
@@ -205,8 +217,11 @@ if [ -n "${IKOS_ANALYZER}" ] && [ -x "${IKOS_ANALYZER}" ]; then
   if [ -z "${IKOS_REPORT}" ] || [ ! -x "${IKOS_REPORT}" ]; then
     IKOS_REPORT="$(dirname "${IKOS_ANALYZER}")/ikos-report"
   fi
-  "${OPT}" --passes="function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,lower-switch),dce" \
-    "${BUILD_DIR}/nitgb_seed.ll" -o "${BUILD_DIR}/nitgb_seed.bc"
+  "${OPT}" -S --passes="function(sroa,instcombine<no-verify-fixpoint>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,lower-switch),dce" \
+    "${BUILD_DIR}/nitgb_seed.ll" -o "${BUILD_DIR}/nitgb_seed_nikos.ll"
+  python3 -Werror -B "${SEED_DIR}/../scripts/lower_select_for_nikos.py" \
+    "${BUILD_DIR}/nitgb_seed_nikos.ll" "${BUILD_DIR}/nitgb_seed_nikos_ns.ll"
+  "${OPT}" "${BUILD_DIR}/nitgb_seed_nikos_ns.ll" -o "${BUILD_DIR}/nitgb_seed.bc"
   rm -f "${BUILD_DIR}/seed_ikos.db"
   "${IKOS_ANALYZER}" -d=var-pack-dbm-congruence -a=boa -a=dbz -a=nullity -a=prover \
     --entry-points="npk.nitgb_seed.run_contract_selftests" \

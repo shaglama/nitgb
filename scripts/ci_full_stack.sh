@@ -24,17 +24,29 @@ NPK_BIN_DIR="$(cd "$(dirname "$NPKC")" && pwd)"
 if [[ -z "${NPKRT_O:-}" ]]; then
     if [[ -f "$NPK_BIN_DIR/npkrt.o" ]]; then
         NPKRT_O="$NPK_BIN_DIR/npkrt.o"
+    elif [[ -f "$NPK_BIN_DIR/../lib/nitpick/npkrt.o" ]]; then
+        NPKRT_O="$(cd "$NPK_BIN_DIR/../lib/nitpick" && pwd)/npkrt.o"
     elif [[ -n "${NITPICK_ROOT:-}" && -f "${NITPICK_ROOT}/build/npkrt.o" ]]; then
         NPKRT_O="${NITPICK_ROOT}/build/npkrt.o"
     else
-        echo "error: npkrt.o not found next to npkc (set NPKRT_O=/path/to/npkrt.o)" >&2
+        echo "error: npkrt.o not found next to npkc, in ../lib/nitpick, or in NITPICK_ROOT/build (set NPKRT_O=/path/to/npkrt.o)" >&2
         exit 2
     fi
 fi
 
-OPT="${OPT:-${NITGB_OPT:-$(command -v opt || true)}}"
-LLC="${LLC:-${NITGB_LLC:-$(command -v llc || true)}}"
-LLD="${LLD:-${NITGB_LLD:-$(command -v ld.lld || true)}}"
+find_llvm_tool() {
+    local primary="$1"
+    local fallback="$2"
+    if command -v "$primary" >/dev/null 2>&1; then
+        command -v "$primary"
+    elif command -v "$fallback" >/dev/null 2>&1; then
+        command -v "$fallback"
+    fi
+}
+
+OPT="${OPT:-${NITGB_OPT:-$(find_llvm_tool opt opt-20)}}"
+LLC="${LLC:-${NITGB_LLC:-$(find_llvm_tool llc llc-20)}}"
+LLD="${LLD:-${NITGB_LLD:-$(find_llvm_tool ld.lld ld.lld-20)}}"
 for tool_var in OPT LLC LLD; do
     tool_val="${!tool_var}"
     if [[ -z "$tool_val" || ! -x "$tool_val" ]]; then
@@ -280,7 +292,10 @@ for ex in "${CARTS[@]}"; do
         "$WORK_TMP/${ex}_raw.ll" -o "$WORK_TMP/${ex}_opt.ll"
     "$WORK_TMP/nitgb-core-O0" "$WORK_TMP/${ex}_opt.ll" "examples/$ex/nitgb.toml" "$WORK_TMP/${ex}_O0.asm" --raw-ll "$WORK_TMP/${ex}_raw.ll"
     "$WORK_TMP/nitgb-core"    "$WORK_TMP/${ex}_opt.ll" "examples/$ex/nitgb.toml" "$WORK_TMP/${ex}_O2.asm" --raw-ll "$WORK_TMP/${ex}_raw.ll"
-    cmp -s "$WORK_TMP/${ex}_O0.asm" "$WORK_TMP/${ex}_O2.asm"
+    if ! cmp -s "$WORK_TMP/${ex}_O0.asm" "$WORK_TMP/${ex}_O2.asm"; then
+        echo "error: -O0 and opt -O2 SM83 assembly differ for $ex" >&2
+        exit 1
+    fi
 done
 echo "      -O0 and opt -O2 produced byte-identical SM83 assembly across all 6 cartridges!"
 

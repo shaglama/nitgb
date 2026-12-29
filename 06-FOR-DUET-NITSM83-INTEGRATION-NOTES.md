@@ -6,7 +6,7 @@
 
 ## 1. Standalone CLI Assembler Interface & Nine SM83 Dialect Invariants
 
-`nitgb` targets `nitsm83` strictly as a standalone command-line assembler/linker (with `RGBDS` `1.0.4` serving as a byte-identical reference/fallback toolchain). Every `.asm` file emitted by `src/codegen/asm_emitter.npk` and `phase0-seed/src/nitgb_seed.npk` satisfies nine dialect invariants shared by `nitsm83` and `RGBDS`:
+`nitgb` targets `nitsm83` strictly as a standalone command-line assembler/linker (with `RGBDS` `1.0.4` serving as a byte-identical reference/fallback toolchain). Every `.asm` file emitted by `src/codegen/asm_emitter.npk` and `phase0-seed/src/nitgb_seed.npk` satisfies the same nine dialect rules as doc 03 §3. The six groups below are those rules, collected for the assembler interface:
 
 1. **Label Syntax & Scoping:** Every global and local label ends with `:` (or `::` for exported symbols), sits alone on its own line, never places a `.l_*` local label before the first non-local label of a `SECTION`, and never contains more than one dot (`.`).
 2. **Collision-Free Reserved-Word Prefix Shield:** Every emitted identifier begins with an explicit namespace prefix—`f_` (functions), `k_` (ROM constants / `DEF`), `v_` (`WRAM0` variables), `h_` (`HRAM` variables), or `.l_` (basic-block local labels)—escapes body characters injectively (`_` $\to$ `_u`, `.` $\to$ `__`, `-` $\to$ `_m`, `$` $\to$ `_d`, other $\to$ `_xHH`), and joins function-local frame slots with `_L` (`v_<fn>_L<local>`, `h_<fn>_L<local>`). Neither reserved SM83 register/condition tokens (`a..l`, `af`, `bc`, `de`, `hl`, `sp`, `z`, `nz`, `nc`, `c`) nor ~150 case-insensitive assembler keywords (`set`, `load`, `bank`, `high`, `low`, `div`, `union`, `section`, `align`, `for`, `break`, `print`, `strlen`, etc.) can ever appear as a bare symbol, and distinct Nitpick/LLVM identifiers (`a.b` vs `a__b`, or local `%ux` in `@f` vs global `@f_x`) remain distinct.
@@ -41,7 +41,7 @@ To guarantee byte-identical `.gb` outputs and post-link bank verification across
 - Immediately after linking, `driver/pipeline.npk` reads `<cart.sym>` (`BANK:ADDR NAME`) and runs `audit_postlink_sym_cross_bank_calls` (`NITGB-VERIFY-006`) to confirm from the linker's placed symbol addresses that no function makes a direct `call` or `jp` across distinct `ROMX` banks without routing through `f_nitgb_bcall`.
 
 ### 2.3 Diagnostic Span Remapping & Exit Codes (`driver/diag_remap.npk`)
-- Lines matching `FILE:LINE:COLUMN: (error|warning): TEXT` are remapped through `SourceMapV1` back to `.npk` `FILE:LINE:COLUMN` spans (annotating `[asm line L, section S]`).
+- Lines matching `FILE:LINE:COLUMN: (error|warning): TEXT` are remapped through `SourceMapV1` back to the originating `.npk` file (annotating `[asm line L, section S]`). Line and column come from LLVM `!dbg` when present; current `npkc` output has none, so those fields stay `1:1`.
 - Unlocated `error: TEXT` lines, leading-space source-snippet continuation lines, and final summary lines (`N errors, so there's no ROM`) return `matched == false` from `parse_nitsm83_diag_line` and pass through verbatim to stderr.
 - Exit codes preserve `nitsm83`'s classification: `0` = ROM built; `1` = source or missing-include error; `2` = CLI usage error; `3` = output file write failure; `>= 10` = internal tool fault.
 
@@ -52,7 +52,7 @@ To guarantee byte-identical `.gb` outputs and post-link bank verification across
 
 ## 3. Classification of `CARBON CORE` Hardware & Gameplay Guarantees
 
-To keep static proof claims distinct from tested library behavior and emulation soak checks, `nitgb` separates the `CARBON CORE` verification guarantees into three explicit categories:
+To keep static proof claims distinct from tested library behavior and emulation soak checks, `nitgb` separates the `CARBON CORE` verification guarantees into three explicit categories. The headless oracle reports 8 directed checks; the table below numbers 11 guarantees so each mechanism stays distinct:
 
 | Category | Invariants Covered | Mechanism in `nitgb` v1.0 |
 | :--- | :--- | :--- |

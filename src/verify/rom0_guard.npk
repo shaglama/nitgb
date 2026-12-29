@@ -78,6 +78,70 @@ pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
         ));
     }
 
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_Rst0\", ROM0[$0000]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_Rst0\", ROM0[$0000]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_VBlank\", ROM0[$0040]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_VBlank\", ROM0[$0040]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_Stat\", ROM0[$0048]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_Stat\", ROM0[$0048]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_Timer\", ROM0[$0050]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_Timer\", ROM0[$0050]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_Serial\", ROM0[$0058]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_Serial\", ROM0[$0058]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Vec_Joypad\", ROM0[$0060]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Vec_Joypad\", ROM0[$0060]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"Cart_Header\", ROM0[$0100]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"Cart_Header\", ROM0[$0100]"));
+    }
+    if ((raw find_sub_from(asm_text, "SECTION \"ROM0_Boot\", ROM0[$0150]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing fixed SECTION \"ROM0_Boot\", ROM0[$0150]"));
+    }
+    int64:boot_at = raw find_sub_from(asm_text, "f_nitgb_boot::", 0i64);
+    int64:sp_at = raw find_sub_from(asm_text, "ld sp, v_stack_top", 0i64);
+    int64:wram_at = raw find_sub_from(asm_text, "ld hl, $C000", 0i64);
+    int64:hram_at = raw find_sub_from(asm_text, "ld hl, $FF8A", 0i64);
+    int64:di_at = raw find_sub_from(asm_text, "    di", 0i64);
+    if ((boot_at < 0i64) || (sp_at < 0i64) || (wram_at < 0i64) || (hram_at < 0i64) || (di_at < 0i64) ||
+        (di_at < boot_at) || (wram_at < boot_at) || (hram_at < boot_at) ||
+        (sp_at < wram_at) || (sp_at < hram_at) || (sp_at < di_at)) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Inline boot RAM clear of $C000..$DFFF and $FF8A..$FFFE must run under di before ld sp, v_stack_top"));
+    }
+    if ((raw find_sub_from(asm_text, "LOAD \"HRAM_OamDma\", HRAM[$FF80]", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing LOAD \"HRAM_OamDma\", HRAM[$FF80]"));
+    }
+    if ((raw find_sub_from(asm_text, "ASSERT (h_oam_dma_end - h_oam_dma) <= 10", 0i64)) < 0i64) {
+        drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+            "NITGB-VERIFY-004: Missing ASSERT (h_oam_dma_end - h_oam_dma) <= 10"));
+    }
+    int64:hf = raw find_sub_from(asm_text, "SECTION \"HRAM_Frames_", 0i64);
+    while (hf >= 0i64) decreases (asm_text.len + 1i64 - hf) {
+        int64:nlh = raw find_byte_from(asm_text, 10u8, hf);
+        int64:hend = asm_text.len;
+        if (nlh >= 0i64) { hend = nlh; }
+        string:hln = raw slice_safe(asm_text, hf, hend);
+        if ((raw find_sub_from(hln, "HRAM[$FF", 0i64)) < 0i64) {
+            drop list_push(@diags, raw make_diag(1004i32, true, origin_npk, 1i32, 1i32, 1i32,
+                string_concat("NITGB-VERIFY-004: HRAM frame section must be pinned at a fixed HRAM address: ", hln)));
+        }
+        hf = raw find_sub_from(asm_text, "SECTION \"HRAM_Frames_", hend);
+    }
+
     // 2. Verify `ROM0` code footprint (`<= 16384` B banked, `<= 32768` B tiny) & `NITGB-VERIFY-006` cross-bank calls
     int32:rom0_code_bytes = 512i32; // crt0 + vectors + header reserve
     int64:fi = 0i64;
@@ -88,24 +152,34 @@ pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
             if (fn_bk == 0i32) {
                 rom0_code_bytes = rom0_code_bytes + sm83_fns[fi].items[ii].byte_len;
             }
+            bool:xbank_edge = false;
+            string:csym = "";
             if ((!cm.tiny_32k) && sm83_fns[fi].items[ii].is_call) {
-                string:csym = string_concat(sm83_fns[fi].items[ii].callee_sym, "");
-                if ((!string_equals(csym, "f_nitgb_bcall")) && (!string_equals(csym, "h_oam_dma"))) {
-                    int64:cj = 0i64;
-                    while (cj < sm83_fns.count) decreases (sm83_fns.count - cj) {
-                        if (string_equals(sm83_fns[cj].asm_fn_sym, csym)) {
-                            int32:cbk = sm83_fns[cj].bank;
-                            if ((cbk > 0i32) && (cbk != fn_bk)) {
-                                drop list_push(@diags, raw make_diag(
-                                    1006i32, true, origin_npk, sm83_fns[fi].items[ii].dbg_line, sm83_fns[fi].items[ii].dbg_col, 0i32,
-                                    string_concat("NITGB-VERIFY-006: Direct cross-bank call from bank ", string_concat(int_to_string(fn_bk => int64),
-                                    string_concat(" to ", string_concat(csym, string_concat(" in ROMX bank ", string_concat(int_to_string(cbk => int64), " without f_nitgb_bcall"))))))
-                                ));
-                            }
-                            break;
+                xbank_edge = true;
+                csym = string_concat(sm83_fns[fi].items[ii].callee_sym, "");
+            } else {
+                if ((!cm.tiny_32k) && sm83_fns[fi].items[ii].is_branch &&
+                    (raw str_starts(sm83_fns[fi].items[ii].target_label, "f_"))) {
+                    xbank_edge = true;
+                    csym = string_concat(sm83_fns[fi].items[ii].target_label, "");
+                }
+            }
+            if (xbank_edge && (!string_equals(csym, "f_nitgb_bcall")) && (!string_equals(csym, "h_oam_dma")) &&
+                (!string_equals(csym, "f_nitgb_jp_hl"))) {
+                int64:cj = 0i64;
+                while (cj < sm83_fns.count) decreases (sm83_fns.count - cj) {
+                    if (string_equals(sm83_fns[cj].asm_fn_sym, csym)) {
+                        int32:cbk = sm83_fns[cj].bank;
+                        if ((cbk > 0i32) && (cbk != fn_bk)) {
+                            drop list_push(@diags, raw make_diag(
+                                1006i32, true, origin_npk, sm83_fns[fi].items[ii].dbg_line, sm83_fns[fi].items[ii].dbg_col, 0i32,
+                                string_concat("NITGB-VERIFY-006: Direct cross-bank call/jump from bank ", string_concat(int_to_string(fn_bk => int64),
+                                string_concat(" to ", string_concat(csym, string_concat(" in ROMX bank ", string_concat(int_to_string(cbk => int64), " without f_nitgb_bcall"))))))
+                            ));
                         }
-                        cj = cj + 1i64;
+                        break;
                     }
+                    cj = cj + 1i64;
                 }
             }
             ii = ii + 1i64;

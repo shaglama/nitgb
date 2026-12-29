@@ -410,7 +410,18 @@ pub func:isel_call_or_intrinsic = bool(
     int32:cl = ins.dbg_col;
     string:cal = string_concat(ins.callee, "");
 
-    if (string_equals(cal, "@npk_chain_reset") || string_equals(cal, "@npk_trap") ||
+    if (string_equals(cal, "@npk_trap")) {
+        int32:trap_seq = <-uid_counter;
+        <-uid_counter = trap_seq + 1i32;
+        string:trap_lbl = string_concat(".l_trap_", int_to_string(trap_seq => int64));
+        drop mir_emit_insn(out, "di", 1i32, 4i32, 0u8, ln, cl);
+        drop mir_emit_label(out, trap_lbl, false, ln, cl);
+        drop mir_emit_insn(out, "halt", 1i32, 4i32, 0u8, ln, cl);
+        drop mir_emit_insn(out, "nop", 1i32, 4i32, 0u8, ln, cl);
+        drop mir_emit_jr(out, Sm83Cond.Always, trap_lbl, ln, cl);
+        pass true;
+    }
+    if (string_equals(cal, "@npk_chain_reset") ||
         raw str_starts(cal, "@llvm.assume") || raw str_starts(cal, "@llvm.lifetime.")) {
         pass true;
     }

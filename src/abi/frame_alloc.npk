@@ -523,6 +523,7 @@ pub func:allocate_static_frames_with_state = FramePlan(
     int32:tot_wram = 256i32 + state_bytes + 1i32;
 
     int64:rk_idx = 0i64;
+    int32:hram_addr = 65422i32;
     while (rk_idx < 5i64) decreases (5i64 - rk_idx) {
         RootKind:cur_rk = all_roots[rk_idx];
         string:rtag = string_concat(root_tags[rk_idx], "");
@@ -538,7 +539,8 @@ pub func:allocate_static_frames_with_state = FramePlan(
             k = k + 1i64;
         }
 
-        drop strbuf_line(@hsb, string_concat("SECTION \"HRAM_Frames_", string_concat(rtag, "\", HRAM")));
+        drop strbuf_line(@hsb, string_concat("SECTION \"HRAM_Frames_", string_concat(rtag, string_concat("\", HRAM[", string_concat(raw hex_u16(hram_addr), "]")))));
+        hram_addr = hram_addr + hram_used[rk_idx];
         drop strbuf_line(@hsb, string_concat("h_phi_tmp_r", string_concat(int_to_string(rk_idx), "::")));
         drop strbuf_line(@hsb, "    ds 2");
         k = 0i64;
