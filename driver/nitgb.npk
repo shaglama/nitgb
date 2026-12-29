@@ -13,7 +13,7 @@ mod:nitgb;
 
 use "../src/core/intern.npk".*;
 use "../src/core/span_fmt.npk".*;
-use "../src/verify/sym_audit.npk".*;
+use "../src/verify/hw_verifier.npk".{verify_asm_listing};
 use "../lib/nproc.npk".{EProcArgs, EProcDeadline, EProcWait, EProcSpawn};
 use "./pipeline.npk".*;
 
@@ -92,7 +92,7 @@ async func:main = int32(cstring[]:argv) {
             discard((await err_line(string_concat("error: cannot read ", ap))) ?| NIL);
             exit 1i32;
         }
-        List<CompilerDiag>:diags = raw audit_emitted_asm_syntax(ard.value, ap);
+        List<CompilerDiag>:diags = raw verify_asm_listing(ard.value, ap);
         if (diags.count > 0i64) {
             int64:k = 0i64;
             while (k < diags.count) decreases (diags.count - k) {

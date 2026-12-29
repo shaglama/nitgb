@@ -86,6 +86,17 @@ pub func:verify_frame_preemption_disjoint = bool(FramePlan:fp) never fails {
     pass true;
 };
 
+// What a whole cartridge's listing can be checked for with nothing but its text to go by (`nitgb verify-asm`): the syntax
+// audit, `NITGB-VERIFY-004` and `NITGB-VERIFY-005`. The size of `ROM0` and the other rules need the program it came from.
+pub func:verify_asm_listing = List<CompilerDiag>(string:asm_text, string:origin) never fails {
+    List<CompilerDiag>:all_diags = raw audit_emitted_asm_syntax(asm_text, origin);
+    List<CompilerDiag>:fs = raw verify_fixed_sections_and_logo(asm_text, origin);
+    drop append_diags(@all_diags, fs);
+    List<CompilerDiag>:cp = raw verify_crt0_required_parts(asm_text, origin);
+    drop append_diags(@all_diags, cp);
+    pass all_diags;
+};
+
 pub func:run_hw_verifier = HwVerifyReport(
     EmittedProgram:ep,
     CartManifest:cm,

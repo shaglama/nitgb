@@ -213,7 +213,14 @@ print(f"      Headless PyBoy DMG emulation verified! 32 KiB SHA-256={sha} | VBla
 PY
 
 echo "[6/6] Running NIKOS static analyzer on contract modules..."
-if [ -n "${IKOS_ANALYZER}" ] && [ -x "${IKOS_ANALYZER}" ]; then
+# An analyzer that doesn't start (a missing shared library, say) counts as none.
+NIKOS_MISSING=""
+if [ -z "${IKOS_ANALYZER}" ] || [ ! -x "${IKOS_ANALYZER}" ]; then
+  NIKOS_MISSING="ikos-analyzer not found on PATH"
+elif ! "${IKOS_ANALYZER}" --version >/dev/null 2>&1; then
+  NIKOS_MISSING="${IKOS_ANALYZER} doesn't start"
+fi
+if [ -z "${NIKOS_MISSING}" ]; then
   if [ -z "${IKOS_REPORT}" ] || [ ! -x "${IKOS_REPORT}" ]; then
     IKOS_REPORT="$(dirname "${IKOS_ANALYZER}")/ikos-report"
   fi
@@ -233,9 +240,9 @@ if [ -n "${IKOS_ANALYZER}" ] && [ -x "${IKOS_ANALYZER}" ]; then
   echo "      NIKOS proved run_contract_selftests SAFE (0 definite unsafe checks, 0 warnings)."
   SEED_NIKOS_RAN=1
 else
-  echo "      SKIPPED: ikos-analyzer not found on PATH."
+  echo "      SKIPPED: ${NIKOS_MISSING}."
   if [ "${NITGB_ALLOW_NO_NIKOS:-0}" != "1" ]; then
-    echo "error: Gate [6/6] requires ikos-analyzer (set NITGB_ALLOW_NO_NIKOS=1 to allow skipping)" >&2
+    echo "error: Gate [6/6] requires a working ikos-analyzer (set NITGB_ALLOW_NO_NIKOS=1 to allow skipping)" >&2
     exit 1
   fi
   SEED_NIKOS_RAN=0

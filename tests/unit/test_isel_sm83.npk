@@ -27,6 +27,18 @@ func:items_contain = bool(List<Sm83Item>:items, string:needle) never fails {
     pass false;
 };
 
+// The items' text, one after the other with `; ` between them.
+func:items_text = string(List<Sm83Item>:items) never fails {
+    string:out = "";
+    int64:i = 0i64;
+    while (i < items.count) decreases (items.count - i) {
+        if (i > 0i64) { out = string_concat(out, "; "); }
+        out = string_concat(out, items[i].text);
+        i = i + 1i64;
+    }
+    pass out;
+};
+
 // The `.asm` that `ir_txt` compiles to, or "" when it is refused.
 func:listing_of = string(string:ir_txt, string:toml_txt) never fails {
     CoreCompileOutput:res = raw compile_ll_to_sm83(ir_txt, toml_txt, "g.npk", "g.asm");
@@ -260,6 +272,37 @@ func:main = int32(cstring[]:_~argv) {
     if (!(raw items_contain(srem16_out, "sub b"))) { exit 22i32; }
     if (!(raw items_contain(srem16_out, ".l_d16pde_"))) { exit 26i32; }
     if (!(raw items_contain(srem16_out, ".l_d16pos_"))) { exit 27i32; }
+
+    // 4b. 16-bit `Sub`, whole: `%z = %w - %z` loads `DE` with the right operand and `HL` with the left one, then takes the
+    //     low byte away before the high one, with the borrow (`sub e` and then `sbc a, d`) and nothing between them that
+    //     touches carry. A constant on the right is an addition of its negative.
+    LlInstr:sub16_ins = LlInstr{
+        op: LlOp.Sub,
+        dst: "%z",
+        dst_bits: 16i32,
+        pred: CmpPred.Eq,
+        a: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%w", bit_width: 16i32, out_of_i16_range: false },
+        b: LlOperand{ kind: OpKind.Reg, imm: 0i32, sym: "%z", bit_width: 16i32, out_of_i16_range: false },
+        c: raw op_none(),
+        gep_const_off: 0i32,
+        gep_idx_scale: 1i32,
+        alloca_bytes: 0i32,
+        callee: "",
+        false_bb: "",
+        call_args: raw list_init::<LlOperand>(1i64),
+        phi_in: raw list_init::<PhiIncoming>(1i64),
+        sw_arms: raw list_init::<SwitchArm>(1i64),
+        raw_line: "",
+        dbg_line: 1i32,
+        dbg_col: 1i32
+    };
+    List<Sm83Item>:sub16_out = raw list_init::<Sm83Item>(16i64);
+    if (!(raw isel_alu_or_mem(@sub16_out, ff, gls, sub16_ins, @seq))) { exit 65i32; }
+    if (!string_equals(raw items_text(sub16_out), "ldh a, [h_f_z]; ld e, a; ldh a, [h_f_z + 1]; ld d, a; ldh a, [h_f_w]; ld l, a; ldh a, [h_f_w + 1]; ld h, a; ld a, l; sub e; ld l, a; ld a, h; sbc a, d; ld h, a; ld a, l; ldh [h_f_z], a; ld a, h; ldh [h_f_z + 1], a")) { exit 66i32; }
+    sub16_ins.b = LlOperand{ kind: OpKind.Imm, imm: 300i32, sym: "", bit_width: 16i32, out_of_i16_range: false };
+    List<Sm83Item>:sub16k_out = raw list_init::<Sm83Item>(16i64);
+    if (!(raw isel_alu_or_mem(@sub16k_out, ff, gls, sub16_ins, @seq))) { exit 67i32; }
+    if (!string_equals(raw items_text(sub16k_out), "ldh a, [h_f_w]; ld l, a; ldh a, [h_f_w + 1]; ld h, a; ld a, l; add a, $D4; ld l, a; ld a, h; adc a, $FE; ld h, a; ld a, l; ldh [h_f_z], a; ld a, h; ldh [h_f_z + 1], a")) { exit 68i32; }
 
     // 5. `zext i16 300 to i64` and `sext i16 300 to i64` (value > 255 = `$012C`):
     //    must become `LlOp.Move` 16->16 in `ll_narrow` AND preserve high byte `$01` (`ld hl, $012C`, never `ld h, $00`!)

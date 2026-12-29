@@ -186,18 +186,11 @@ pub func:verify_crt0_required_parts = List<CompilerDiag>(string:asm_text, string
     pass diags;
 };
 
-pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
-    string:asm_text,
-    CartManifest:cm,
-    FramePlan:_~fp,
-    List<Sm83Fn>:sm83_fns,
-    string:origin_npk
-) never fails {
+// What the listing's text alone says: no unauthorized fixed `ROM0[$...]` section and no unpinned `HRAM_Frames_*`
+// (`NITGB-VERIFY-004`), and the 48-byte zero-logo (`ds 48, $00`, `NITGB-VERIFY-005`).
+pub func:verify_fixed_sections_and_logo = List<CompilerDiag>(string:asm_text, string:origin_npk) never fails {
     List<CompilerDiag>:diags = raw list_init::<CompilerDiag>(4i64);
-
-    // 1. Scan `.asm` lines for unauthorized fixed `ROM0[$...]` overlaps & unpinned `HRAM_Frames_*` (`NITGB-VERIFY-004`),
-    //    and verify 48-byte zero-logo (`ds 48, $00`, `NITGB-VERIFY-005`).
-    //    (Note: HRAM / WRAM0 static frame overflows report `NITGB-VERIFY-007` (`1007`) alone via `hw_verifier.npk`!)
+    // (Note: HRAM / WRAM0 static frame overflows report `NITGB-VERIFY-007` (`1007`) alone via `hw_verifier.npk`!)
     bool:in_header = false;
     bool:saw_zero_logo = false;
     fixed uint8[]:ab = string_bytes(asm_text);
@@ -248,6 +241,18 @@ pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
             "NITGB-VERIFY-005: Cart_Header is missing mandatory `ds 48, $00` zero-logo reservation at $0104..$0133"
         ));
     }
+    pass diags;
+};
+
+pub func:verify_rom0_logo_and_banking = List<CompilerDiag>(
+    string:asm_text,
+    CartManifest:cm,
+    FramePlan:_~fp,
+    List<Sm83Fn>:sm83_fns,
+    string:origin_npk
+) never fails {
+    // 1. The listing's own text
+    List<CompilerDiag>:diags = raw verify_fixed_sections_and_logo(asm_text, origin_npk);
 
     // 2. Verify `ROM0` code footprint (`<= 16384` B banked, `<= 32768` B tiny) & `NITGB-VERIFY-006` cross-bank calls
     int32:rom0_code_bytes = 512i32; // crt0 + vectors + header reserve
